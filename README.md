@@ -13,7 +13,7 @@ A high-performance, asynchronous Rust library for pinging Minecraft servers to r
 - **Java & Bedrock Support**: Supports pinging both Java and Bedrock (MCPE) edition servers.
 - **Optimized Performance**: Zero-copy packet framing, single-pass MOTD deserialization, and a single deadline timer per ping (see [Performance](#-performance)).
 - **Robust DNS Support**: Full support for SRV record resolution (`_minecraft._tcp`), resolved concurrently.
-- **Rich Metadata**: Parses MOTD (plain and JSON components), player samples, versions, and ModInfo (Forge/Fabric).
+- **Rich Metadata**: Parses MOTD (plain and JSON components), player samples, versions, ModInfo (Forge/Fabric), and 26.4 `contact` (`status-contact-details`).
 - **Resource Efficient**: Shared DNS resolver to minimize overhead during batch pings; optional shared UDP socket for Bedrock scans; optional skipping of heavy fields (`favicon`, player sample).
 - **Security**: Built-in IP filtering capability to prevent SSRF (Server-Side Request Forgery) attacks by blocking private or reserved IP addresses.
 
@@ -23,14 +23,14 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-minecraft-pinger = "1.0"
+minecraft-pinger = "1.1.2"
 tokio = { version = "1.0", features = ["full"] }
 ```
 
 > **Note**: Both `java` and `bedrock` features are enabled by default. If you only need one, you can disable the default features:
 > ```toml
 > [dependencies]
-> minecraft-pinger = { version = "1.0", default-features = false, features = ["java"] }
+> minecraft-pinger = { version = "1.1.2", default-features = false, features = ["java"] }
 > ```
 
 ## 🚀 Quick Start
@@ -189,6 +189,10 @@ The library uses a custom `PingError` enum to categorize failures:
 - `BlockedEndpoint(Vec<IpAddr>)`: Every resolved IP was rejected by the IP filter (lists the culprits).
 - `DnsParse` / `DnsIpNotFound` / `AddressParse`: DNS resolution failures.
 - `Init`: Resolver initialization failure.
+- `Utf8Error`: Invalid UTF-8 in a decoded string.
+- `InvalidHostInput`: Malformed 26.4 handshake host input (`id@host` / `host?key=value`).
+- `HandshakeHostTooLong`: Final handshake host exceeds 1024 bytes (vanilla 26.4 limit).
+- `InvalidConnectionProperty`: Rejected 26.4 connection property key (`_`-prefixed keys are reserved).
 
 ## 🔼 Migrating from 0.x to 1.0
 
