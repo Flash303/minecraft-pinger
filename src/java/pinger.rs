@@ -65,7 +65,11 @@ impl MinecraftPinger {
             })?;
         let _ = stream.set_nodelay(true);
 
-        debug!("Stream connected to {:?}", stream.peer_addr().ok());
+        let connected_addr = stream.peer_addr().ok();
+        debug!("Stream connected to {:?}", connected_addr);
+
+        
+        let handshake_port = connected_addr.map(|a| a.port()).unwrap_or(port);
 
         let start_time = Instant::now();
 
@@ -112,7 +116,7 @@ impl MinecraftPinger {
         write_ping_handshake(
             &mut buffer,
             &handshake_host,
-            &port,
+            &handshake_port,
             &config.protocol_version(),
         )?;
         write_ping_request(&mut buffer);
@@ -121,8 +125,6 @@ impl MinecraftPinger {
             .await?
             .map_err(|_| PingError::SendPacket)?;
         debug!("Stream all packets !");
-
-        let connected_addr = stream.peer_addr().ok();
 
         let mut packet = timeout_at(deadline, read_packet(&mut stream)).await??;
         debug!("Received Packet ID: {}", packet.id());
