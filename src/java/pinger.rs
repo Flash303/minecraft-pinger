@@ -68,7 +68,6 @@ impl MinecraftPinger {
         let connected_addr = stream.peer_addr().ok();
         debug!("Stream connected to {:?}", connected_addr);
 
-        
         let handshake_port = connected_addr.map(|a| a.port()).unwrap_or(port);
 
         let start_time = Instant::now();
