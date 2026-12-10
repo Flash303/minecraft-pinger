@@ -2,4 +2,6 @@ pub mod component;
 pub mod config;
 pub mod model;
 pub mod pinger;
-pub mod protocol;
+
+pub(crate) mod handshake;
+pub(crate) mod protocol;

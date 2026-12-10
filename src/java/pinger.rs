@@ -3,11 +3,13 @@ use crate::common::dns::resolve_filtered_addrs;
 use crate::common::protocol::read_string;
 use crate::error::PingError;
 use crate::java::config::JavaPingConfig;
+use crate::java::handshake::{MAX_HANDSHAKE_HOST_LEN, finalize_handshake_host, parse_host_input};
 use crate::java::model::{JavaPing, PlayerInfo, RawJavaPing};
 use crate::java::protocol::{read_packet, write_ping_handshake, write_ping_request};
 use bytes::BytesMut;
 use log::debug;
 use serde::de::IgnoredAny;
+use std::borrow::Cow;
 use std::time::Instant;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -40,9 +42,18 @@ impl MinecraftPinger {
     ) -> Result<JavaPing, PingError> {
         debug!("Pinging server {}:{}", ip, port);
 
+        let params_enabled = config.handshake_params_enabled();
+        let parsed_ip = if params_enabled {
+            Some(parse_host_input(ip)?)
+        } else {
+            None
+        };
+
+        let dns_host = parsed_ip.as_ref().map_or(ip, |input| input.base.as_str());
+
         let (hostname, addrs) = timeout_at(
             deadline,
-            resolve_filtered_addrs(self, ip, port, "tcp", config.common().ip_filter()),
+            resolve_filtered_addrs(self, dns_host, port, "tcp", config.common().ip_filter()),
         )
         .await??;
 
@@ -54,29 +65,65 @@ impl MinecraftPinger {
             })?;
         let _ = stream.set_nodelay(true);
 
-        debug!("Stream connected to {:?}", stream.peer_addr().ok());
+        let connected_addr = stream.peer_addr().ok();
+        debug!("Stream connected to {:?}", connected_addr);
+
+        let handshake_port = connected_addr.map(|a| a.port()).unwrap_or(port);
 
         let start_time = Instant::now();
 
+        // Merge order on the wire: address, forced host, builder, auto
+        // `_o` last; SRV target becomes the base. Disabled mode sends the
+        // pre-26.4 verbatim host.
+        // Hoisted so the merged `Cow` can borrow it.
+        let forced = if params_enabled {
+            config
+                .hostname()
+                .as_deref()
+                .map(parse_host_input)
+                .transpose()?
+        } else {
+            None
+        };
+
+        let handshake_host: Cow<'_, str> = if params_enabled {
+            finalize_handshake_host(
+                parsed_ip.as_ref().expect("parsed when enabled"),
+                hostname.as_deref(),
+                forced.as_ref(),
+                config.connection_params(),
+                config.send_srv_origin(),
+                port,
+            )?
+        } else {
+            Cow::Borrowed(
+                config
+                    .hostname()
+                    .as_deref()
+                    .or(hostname.as_deref())
+                    .unwrap_or(ip),
+            )
+        };
+
+        if handshake_host.len() > MAX_HANDSHAKE_HOST_LEN {
+            return Err(PingError::HandshakeHostTooLong {
+                len: handshake_host.len(),
+            });
+        }
+
         let mut buffer = BytesMut::with_capacity(256);
-
-        let classic_hostname = hostname.as_deref().unwrap_or(ip);
-
-        let handshake_host = config.hostname().as_deref().unwrap_or(classic_hostname);
         write_ping_handshake(
             &mut buffer,
-            handshake_host,
-            &port,
+            &handshake_host,
+            &handshake_port,
             &config.protocol_version(),
-        );
+        )?;
         write_ping_request(&mut buffer);
 
         timeout_at(deadline, stream.write_all(&buffer.freeze()))
             .await?
             .map_err(|_| PingError::SendPacket)?;
         debug!("Stream all packets !");
-
-        let connected_addr = stream.peer_addr().ok();
 
         let mut packet = timeout_at(deadline, read_packet(&mut stream)).await??;
         debug!("Received Packet ID: {}", packet.id());
@@ -109,7 +156,8 @@ impl MinecraftPinger {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common::protocol::{write_string, write_var_int};
+    use crate::common::protocol::{read_var_int, write_string, write_var_int};
+    use std::sync::{Arc, Mutex};
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
@@ -133,6 +181,75 @@ mod tests {
             response.extend_from_slice(&payload);
             socket.write_all(&response.freeze()).await.unwrap();
         }
+    }
+
+    /// Decodes the first (handshake) packet bytes into
+    /// `(protocol, host, port)` as sent on the wire.
+    fn decode_handshake(mut data: &[u8]) -> (i32, String, u16) {
+        let _len = read_var_int(&mut data).unwrap();
+        assert_eq!(read_var_int(&mut data).unwrap(), 0x00);
+        let protocol = read_var_int(&mut data).unwrap();
+        let host_len = read_var_int(&mut data).unwrap() as usize;
+        let host = String::from_utf8(data[..host_len].to_vec()).unwrap();
+        let port = u16::from_be_bytes([data[host_len], data[host_len + 1]]);
+        (protocol, host, port)
+    }
+
+    /// Reads socket bytes until the first full packet arrived.
+    async fn read_handshake_packet(socket: &mut TcpStream) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(512);
+        let mut tmp = [0u8; 2048];
+        for _ in 0..8 {
+            let n = socket.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "connection closed before handshake arrived");
+            buf.extend_from_slice(&tmp[..n]);
+            let mut probe: &[u8] = &buf;
+            if let Ok(len) = read_var_int(&mut probe)
+                && probe.len() >= len as usize
+            {
+                break;
+            }
+        }
+        buf
+    }
+
+    async fn fake_server_capture(
+        listener: TcpListener,
+        body: &'static str,
+        captured: Arc<Mutex<Vec<(i32, String, u16)>>>,
+    ) {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let raw = read_handshake_packet(&mut socket).await;
+        captured.lock().unwrap().push(decode_handshake(&raw));
+
+        let mut payload = BytesMut::new();
+        write_var_int(&mut payload, 0);
+        write_string(&mut payload, body);
+        let mut response = BytesMut::new();
+        write_var_int(&mut response, payload.len() as i32);
+        response.extend_from_slice(&payload);
+        socket.write_all(&response.freeze()).await.unwrap();
+    }
+
+    /// Pings a capture fake server, asserting the status still parses and
+    /// the handshake port matches. Returns the handshake `(protocol, host, port)`.
+    async fn ping_capture(ip: &str, config: &JavaPingConfig) -> (i32, String, u16) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured: Arc<Mutex<Vec<(i32, String, u16)>>> = Arc::new(Mutex::new(Vec::new()));
+        tokio::spawn(fake_server_capture(
+            listener,
+            STATUS_BODY,
+            Arc::clone(&captured),
+        ));
+
+        let pinger = MinecraftPinger::new().unwrap();
+        let res = pinger.ping_java_server(ip, port, config).await.unwrap();
+        assert_eq!(res.version.name, "1.20.1");
+
+        let handshake = captured.lock().unwrap().pop().unwrap();
+        assert_eq!(handshake.2, port);
+        handshake
     }
 
     #[tokio::test]
@@ -220,6 +337,50 @@ mod tests {
 
     const STATUS_BODY_NO_PLAYERS: &str =
         "{\"version\":{\"name\":\"Eldium\",\"protocol\":766},\"description\":\"play.eldium.fr\"}";
+
+    #[tokio::test]
+    async fn ping_loopback_handshake_params() {
+        // Plain literal: verbatim host, no params.
+        let (_, host, _) = ping_capture("127.0.0.1", &JavaPingConfig::default()).await;
+        assert_eq!(host, "127.0.0.1");
+
+        // `?` form travels in the handshake; DNS sees the bare base.
+        let (_, host, _) = ping_capture("127.0.0.1?_id=alpha", &JavaPingConfig::default()).await;
+        assert_eq!(host, "127.0.0.1?_id=alpha");
+
+        // `@` form is normalized to `?_id=`.
+        let (_, host, _) = ping_capture("alpha@127.0.0.1", &JavaPingConfig::default()).await;
+        assert_eq!(host, "127.0.0.1?_id=alpha");
+
+        // `?` wins over `@`.
+        let (_, host, _) = ping_capture("aaa@127.0.0.1?_id=bbb", &JavaPingConfig::default()).await;
+        assert_eq!(host, "127.0.0.1?_id=bbb");
+
+        // Builder helpers are vanilla-encoded (`+` for space).
+        let cfg = JavaPingConfig::builder()
+            .set_connection_id("b1")
+            .set_connection_property("region", "eu west")
+            .build();
+        let (_, host, _) = ping_capture("127.0.0.1", &cfg).await;
+        assert_eq!(host, "127.0.0.1?_id=b1&region=eu+west");
+
+        // Builder `_id` wins; shadowed ids are dropped, never duplicated.
+        let cfg = JavaPingConfig::builder().set_connection_id("cfg").build();
+        let (_, host, _) = ping_capture("aaa@127.0.0.1?_id=addr", &cfg).await;
+        assert_eq!(host, "127.0.0.1?_id=cfg");
+
+        // `set_hostname` base wins; params merge in source order.
+        let cfg = JavaPingConfig::builder()
+            .set_hostname(Some("override.local?_id=x".to_string()))
+            .build();
+        let (_, host, _) = ping_capture("127.0.0.1?mode=hardcore", &cfg).await;
+        assert_eq!(host, "override.local?mode=hardcore&_id=x");
+
+        // Legacy switch: verbatim host, no parsing.
+        let cfg = JavaPingConfig::builder().disable_handshake_params().build();
+        let (_, host, _) = ping_capture("127.0.0.1", &cfg).await;
+        assert_eq!(host, "127.0.0.1");
+    }
 
     #[tokio::test]
     async fn ping_loopback_without_players() {

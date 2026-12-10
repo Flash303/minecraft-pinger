@@ -1,6 +1,6 @@
 [package]
 name = "minecraft-pinger"
-version = "1.0.2"
+version = "1.1.0"
 edition = "2024"
 description = "A high-performance, asynchronous Rust library for pinging Minecraft servers to retrieve status, players, and metadata."
 license = "MIT"
@@ -23,6 +23,7 @@ hickory-resolver = { version = "0.26.*", default-features = false, features = [
 
 serde_json = "1.*"
 thiserror = "2.*"
+percent-encoding = "2.*"
 
 bytes = "1.*"
 

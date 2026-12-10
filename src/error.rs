@@ -44,6 +44,15 @@ pub enum PingError {
 
     #[error("Endpoint blocked by IP filter: {0:?}")]
     BlockedEndpoint(Vec<IpAddr>),
+
+    #[error("Invalid handshake host input: {0}")]
+    InvalidHostInput(&'static str),
+
+    #[error("Handshake host exceeds 1024 bytes (got {len} bytes)")]
+    HandshakeHostTooLong { len: usize },
+
+    #[error("Invalid connection property key: {0}")]
+    InvalidConnectionProperty(String),
 }
 
 #[cfg(test)]
@@ -154,6 +163,33 @@ mod tests {
         assert_eq!(
             ping_error.to_string(),
             "Endpoint blocked by IP filter: [10.0.0.1]"
+        );
+    }
+
+    #[test]
+    fn test_ping_error_invalid_host_input() {
+        let ping_error = PingError::InvalidHostInput("empty hostname");
+        assert_eq!(
+            ping_error.to_string(),
+            "Invalid handshake host input: empty hostname"
+        );
+    }
+
+    #[test]
+    fn test_ping_error_handshake_host_too_long() {
+        let ping_error = PingError::HandshakeHostTooLong { len: 1025 };
+        assert_eq!(
+            ping_error.to_string(),
+            "Handshake host exceeds 1024 bytes (got 1025 bytes)"
+        );
+    }
+
+    #[test]
+    fn test_ping_error_invalid_connection_property() {
+        let ping_error = PingError::InvalidConnectionProperty("_admin".to_string());
+        assert_eq!(
+            ping_error.to_string(),
+            "Invalid connection property key: _admin"
         );
     }
 

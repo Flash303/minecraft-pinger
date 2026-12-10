@@ -16,6 +16,8 @@ pub struct JavaPing {
     pub favicon: Option<String>,
     #[serde(rename = "modinfo", default)]
     pub mod_info: Option<ModInfo>,
+    #[serde(default)]
+    pub contact: Option<String>,
 
     #[serde(default)]
     pub latency: u32,
@@ -38,6 +40,8 @@ pub(crate) struct RawJavaPing<F, S> {
     favicon: F,
     #[serde(rename = "modinfo", default)]
     mod_info: Option<ModInfo>,
+    #[serde(default)]
+    contact: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -62,6 +66,7 @@ impl From<RawJavaPing<Option<IgnoredAny>, Option<IgnoredAny>>> for JavaPing {
             description: raw.description,
             favicon: None,
             mod_info: raw.mod_info,
+            contact: raw.contact,
             latency: 0,
             connected_addr: None,
         }
@@ -80,6 +85,7 @@ impl From<RawJavaPing<Option<IgnoredAny>, Option<Vec<PlayerInfo>>>> for JavaPing
             description: raw.description,
             favicon: None,
             mod_info: raw.mod_info,
+            contact: raw.contact,
             latency: 0,
             connected_addr: None,
         }
@@ -98,6 +104,7 @@ impl From<RawJavaPing<Option<String>, Option<IgnoredAny>>> for JavaPing {
             description: raw.description,
             favicon: raw.favicon,
             mod_info: raw.mod_info,
+            contact: raw.contact,
             latency: 0,
             connected_addr: None,
         }
@@ -481,5 +488,56 @@ mod tests {
         let players: Players = serde_json::from_value(json!({})).unwrap();
         assert_eq!(players.online, 0);
         assert_eq!(players.max, 0);
+    }
+
+    #[test]
+    fn test_java_ping_with_contact_26_4() {
+        // Realistic 26.4 payload: `contact` comes from `status-contact-details`.
+        let raw = r#"{"version":{"name":"26.4","protocol":778},"players":{"online":3,"max":20},"description":"A Minecraft Server","contact":"admin@example.com"}"#;
+        let ping: JavaPing = serde_json::from_str(raw).unwrap();
+        assert_eq!(ping.contact.as_deref(), Some("admin@example.com"));
+        assert_eq!(ping.version.protocol, Some(778));
+    }
+
+    #[test]
+    fn test_java_ping_without_contact_defaults_to_none() {
+        let raw =
+            r#"{"version":{"name":"26.4","protocol":778},"description":"A Minecraft Server"}"#;
+        let ping: JavaPing = serde_json::from_str(raw).unwrap();
+        assert!(ping.contact.is_none());
+    }
+
+    #[test]
+    fn test_raw_ping_with_contact_skip_paths() {
+        // `contact` must survive all skip_favicon/skip_sample combinations.
+        let raw = r#"{"version":{"name":"26.4","protocol":778},"players":{"online":3,"max":20,"sample":[{"name":"Player1","id":"uuid1"}]},"description":"Test","favicon":"data:image/png;base64,abc123","contact":"discord.gg/example"}"#;
+
+        let full: JavaPing = serde_json::from_str(raw).unwrap();
+        assert_eq!(full.contact.as_deref(), Some("discord.gg/example"));
+
+        let skip_both = JavaPing::from(
+            serde_json::from_str::<RawJavaPing<Option<IgnoredAny>, Option<IgnoredAny>>>(raw)
+                .unwrap(),
+        );
+        assert_eq!(skip_both.contact.as_deref(), Some("discord.gg/example"));
+        assert!(skip_both.favicon.is_none());
+
+        let skip_favicon = JavaPing::from(
+            serde_json::from_str::<RawJavaPing<Option<IgnoredAny>, Option<Vec<PlayerInfo>>>>(raw)
+                .unwrap(),
+        );
+        assert_eq!(skip_favicon.contact.as_deref(), Some("discord.gg/example"));
+        assert!(skip_favicon.favicon.is_none());
+        assert!(skip_favicon.players.as_ref().unwrap().sample.is_some());
+
+        let skip_sample = JavaPing::from(
+            serde_json::from_str::<RawJavaPing<Option<String>, Option<IgnoredAny>>>(raw).unwrap(),
+        );
+        assert_eq!(skip_sample.contact.as_deref(), Some("discord.gg/example"));
+        assert_eq!(
+            skip_sample.favicon.as_deref(),
+            Some("data:image/png;base64,abc123")
+        );
+        assert!(skip_sample.players.as_ref().unwrap().sample.is_none());
     }
 }
