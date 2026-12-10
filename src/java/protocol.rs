@@ -3,6 +3,7 @@ use crate::common::protocol::{
 };
 use crate::error::PingError;
 use crate::error::PingError::ReadPacket;
+use crate::java::handshake::MAX_HANDSHAKE_HOST_LEN;
 use bytes::{Buf, BufMut, BytesMut};
 use log::debug;
 use tokio::io::AsyncReadExt;
@@ -15,7 +16,12 @@ pub(crate) fn write_ping_handshake(
     hostname: &str,
     port: &u16,
     protocol_version: &i32,
-) {
+) -> Result<(), PingError> {
+    if hostname.len() > MAX_HANDSHAKE_HOST_LEN {
+        return Err(PingError::HandshakeHostTooLong {
+            len: hostname.len(),
+        });
+    }
     let payload_len = 1
         + var_int_len(*protocol_version)
         + var_int_len(hostname.len() as i32)
@@ -28,6 +34,7 @@ pub(crate) fn write_ping_handshake(
     write_string(buffer, hostname);
     buffer.put_u16(*port); // Server Port
     write_var_int(buffer, 1); // next state = 1 status
+    Ok(())
 }
 
 pub(crate) fn write_ping_request(buffer: &mut BytesMut) {
@@ -123,7 +130,7 @@ mod tests {
     #[test]
     fn test_write_ping_handshake() {
         let mut buffer = BytesMut::new();
-        write_ping_handshake(&mut buffer, "example.com", &25565, &775);
+        write_ping_handshake(&mut buffer, "example.com", &25565, &775).unwrap();
 
         // Should have length prefix + handshake data
         assert!(!buffer.is_empty());
@@ -132,6 +139,15 @@ mod tests {
         let mut data = buffer.clone().freeze();
         let length = read_var_int(&mut data).unwrap();
         assert_eq!(length as usize, data.len());
+    }
+
+    #[test]
+    fn test_write_ping_handshake_too_long() {
+        let mut buffer = BytesMut::new();
+        let long = "a".repeat(MAX_HANDSHAKE_HOST_LEN + 1);
+        let err = write_ping_handshake(&mut buffer, &long, &25565, &775).unwrap_err();
+        assert!(matches!(err, PingError::HandshakeHostTooLong { len: 1025 }));
+        assert!(buffer.is_empty());
     }
 
     #[test]

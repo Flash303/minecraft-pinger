@@ -128,9 +128,24 @@ Created using `JavaPingConfig::from(&config)` or `JavaPingConfig::builder()`.
 | Builder Method | Type | Description |
 |----------------|------|-------------|
 | `set_protocol_version` | `i32` | Protocol ID sent in the handshake. |
-| `set_hostname` | `Option<String>` | Override the hostname sent in the handshake (defaults to the IP provided). |
+| `set_hostname` | `Option<String>` | Override the hostname sent in the handshake (defaults to the IP provided). `?`/`@` params inside are parsed and merged like the `ip` argument. |
 | `skip_favicon` | `self` | Skip parsing the `favicon` field (saves a ~20–130 KB allocation per server). |
 | `skip_sample` | `self` | Skip parsing the `players.sample` list. |
+| `set_connection_id` | `impl Into<String>` | 26.4 connection id (`_id` param), matched against `allowed-connection-ids`. Prefer over hand-writing `?_id=...`. |
+| `set_connection_property` | `(impl Into<String>, impl Into<String>)` | Extra 26.4 `?key=value` property (vanilla-encoded). `_`-prefixed keys are rejected. |
+| `set_connection_properties` | `impl IntoIterator<Item = (String, String)>` | Several connection properties at once (order preserved). |
+| `clear_connection_properties` | `self` | Clears all builder-provided connection properties. |
+| `disable_srv_origin` | `self` | Never appends `_o=<host>:<port>` on SRV hits (the default). |
+| `enable_srv_origin` | `self` | Always appends `_o` on SRV hits (vanilla 26.4 parity). Off by default: plain pings stay byte-identical to the pre-26.4 path, since some exact-match frontends reject suffixed hosts. |
+| `disable_handshake_params` | `self` | Bypasses the 26.4 host pipeline (verbatim pre-26.4 behavior). |
+
+The `ip` argument of `ping_java_server` also accepts the vanilla 26.4
+forms `id@host` and `host?key=value&flag`, e.g.
+`pinger.ping_java_server("alpha@mc.example.com", 25565, &cfg)` or
+`pinger.ping_java_server("mc.example.com?_id=alpha", 25565, &cfg)`.
+Only the bare base is resolved via DNS; params travel vanilla-encoded in
+the handshake. On SRV hits the resolved name becomes primary and
+`_o=<typed host>:<port>` is appended automatically (vanilla parity).
 
 ## ⏱️ Performance
 
