@@ -174,9 +174,8 @@ impl JavaPingConfigBuilder {
     }
 
     /// Adds a free 26.4 connection property (`host?key=value`).
-    /// Keys starting with `_` are vanilla-reserved and rejected at ping
-    /// time (use [`set_connection_id`](Self::set_connection_id) for `_id`,
-    /// `set_hostname` for a manual `_o`).
+    /// `_`-prefixed keys are reserved and rejected at ping time (use
+    /// [`set_connection_id`](Self::set_connection_id) for `_id`).
     pub fn set_connection_property(
         mut self,
         key: impl Into<String>,
@@ -215,9 +214,8 @@ impl JavaPingConfigBuilder {
         self
     }
 
-    /// Bypasses the 26.4 host pipeline entirely: `ip` and `hostname` are
-    /// used verbatim as pre-26.4 (no `?`/`@` parsing, no re-encoding, no
-    /// `_o`). Escape hatch for byte-identical legacy behavior.
+    /// Bypasses the 26.4 host pipeline: `ip` and `hostname` go through
+    /// verbatim, pre-26.4 style (no parsing, no re-encoding, no `_o`).
     pub fn disable_handshake_params(mut self) -> Self {
         self.handshake_params = false;
         self

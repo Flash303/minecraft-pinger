@@ -1,18 +1,14 @@
 //! 26.4 handshake host handling.
 //!
-//! Vanilla 26.4 extends the `intention` packet host field with URI-query-like
-//! params (`host?key=value&flag`, empty values allowed without `=`) and an
-//! `id@host` shorthand for `host?_id=id`. When the address comes from an SRV
-//! record, the resolved name becomes primary and the typed address is
-//! appended as `_o` (`host:port`).
+//! Vanilla 26.4 allows query-like params in the `intention` packet host
+//! (`host?key=value&flag`, `id@host` shorthand for `host?_id=id`).
+//! The codec below is byte-compatible with vanilla (`URLEncoder`/
+//! `URLDecoder`, UTF-8): `A-Za-z0-9 - _ . *` stay raw, space becomes `+`,
+//! the rest is uppercase `%XX`. Decoding is single-pass, `+` means space,
+//! malformed `%` rejects the input.
 //!
-//! Codec is byte-compatible with vanilla (`java.net.URLEncoder`/`URLDecoder`,
-//! UTF-8): `A-Za-z0-9 - _ . *` travel raw, space becomes `+`, everything
-//! else is `%XX` (uppercase). `+` decodes back to space, `%` sequences
-//! decode once, malformed `%` rejects the input.
-//!
-//! All functions here are pure (no I/O) and allocation-aware: the common
-//! no-params case returns `Cow::Borrowed` without copying.
+//! Everything here is pure (no I/O); the param-less fast path borrows
+//! without allocating.
 
 use std::borrow::Cow;
 
@@ -21,32 +17,31 @@ use percent_encoding::percent_decode_str;
 
 use crate::error::PingError;
 
-pub(crate) const MAX_HANDSHAKE_HOST_LEN: usize = 1024; // 512 before 26.4
+// Vanilla 26.4 caps the intention host at 1024 bytes (was 255).
+pub(crate) const MAX_HANDSHAKE_HOST_LEN: usize = 1024;
 
 /// Connection id property, matched against `allowed-connection-ids`.
 pub(crate) const ID_KEY: &str = "_id";
 /// SRV origin property (`<typed host>:<typed port>`), auto-added on SRV hits.
 pub(crate) const ORIGIN_KEY: &str = "_o";
 
-const HEXD: &[u8; 16] = b"0123456789ABCDEF";
+const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 
+/// Handshake host split into its DNS-resolvable base and ordered params.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct HostInput {
     pub base: String,
     pub params: Vec<(String, String)>,
 }
 
-/// Splits `id@host?query` into base + params.
+/// Splits `id@host?query` into base + params, mirroring the vanilla client:
+/// the query starts at the last `?`, `id@` only counts before it, segments
+/// split on `&` / first `=`, a missing `=` means an empty value. Keys and
+/// query values are percent-decoded; a `?`-provided `_id` wins over `@`;
+/// the `@` id is kept raw (vanilla injects it unescaped).
 ///
-/// Grammar (mirrors the vanilla client): query starts at the **last** `?`,
-/// `id@` is only recognized before it (an `@` inside the query is data; the
-/// id is stored **raw**, exactly as vanilla injects it into `_id` without
-/// unescaping). `&` splits segments, the first `=` splits key/value, a
-/// missing `=` means empty value. Keys and query values are percent-decoded
-/// (`+` counts as space). Precedence: `?`-provided `_id` wins over `@`.
-///
-/// Fast path: no `?`/`@` means the input is returned verbatim as base
-/// (zero validation, DNS stays authoritative — identical to pre-26.4).
+/// No `?`/`@` means verbatim base with zero validation — DNS stays
+/// authoritative, exactly like pre-26.4.
 pub(crate) fn parse_host_input(raw: &str) -> Result<HostInput, PingError> {
     if !raw.bytes().any(|b| b == b'?' || b == b'@') {
         return Ok(HostInput {
@@ -89,9 +84,9 @@ pub(crate) fn parse_host_input(raw: &str) -> Result<HostInput, PingError> {
     }
 
     let mut params: Vec<(String, String)> = Vec::new();
-    if let Some(q) = query {
-        params.reserve(q.len().saturating_add(1) / 3);
-        for segment in q.split('&') {
+    if let Some(query_str) = query {
+        params.reserve(query_str.len().saturating_add(1) / 3);
+        for segment in query_str.split('&') {
             if segment.is_empty() {
                 continue;
             }
@@ -111,8 +106,7 @@ pub(crate) fn parse_host_input(raw: &str) -> Result<HostInput, PingError> {
         if params.iter().any(|(k, _)| k == ID_KEY) {
             debug!("handshake params: ?_id wins over id@ prefix, dropping @{id}");
         } else {
-            // Stored raw like vanilla (no unescape): encoding happens once,
-            // at build time.
+            // Kept raw like vanilla; encoded once at build time.
             params.insert(0, (ID_KEY.to_owned(), id.to_owned()));
         }
     }
@@ -123,26 +117,26 @@ pub(crate) fn parse_host_input(raw: &str) -> Result<HostInput, PingError> {
     })
 }
 
-/// Vanilla `URLDecoder` semantics: `+` is space, `%XX` decodes once,
-/// malformed `%` is an error (vanilla rejects the whole address).
+/// Percent-decodes one query component: `+` is space, `%XX` decodes once,
+/// malformed `%` is an error.
 #[inline]
 fn decode_component(raw: &str) -> Result<String, PingError> {
     if !raw.bytes().any(|b| b == b'+' || b == b'%') {
         return Ok(raw.to_owned());
     }
-    let unplussed: Cow<'_, str> = if raw.bytes().any(|b| b == b'+') {
+    let plus_as_space: Cow<'_, str> = if raw.bytes().any(|b| b == b'+') {
         Cow::Owned(raw.replace('+', " "))
     } else {
         Cow::Borrowed(raw)
     };
-    check_percent_escapes(&unplussed)?;
-    percent_decode_str(&unplussed)
+    check_percent_escapes(&plus_as_space)?;
+    percent_decode_str(&plus_as_space)
         .decode_utf8()
         .map(|cow| cow.into_owned())
         .map_err(|_| PingError::InvalidHostInput("invalid percent-encoding"))
 }
 
-/// Every `%` must be followed by two hex digits; vanilla throws otherwise.
+/// Every `%` must be followed by two hex digits.
 #[inline]
 fn check_percent_escapes(s: &str) -> Result<(), PingError> {
     let bytes = s.as_bytes();
@@ -163,8 +157,7 @@ fn check_percent_escapes(s: &str) -> Result<(), PingError> {
     Ok(())
 }
 
-/// Renders `base` + vanilla-encoded params. Borrowed (zero-alloc) when
-/// param-less.
+/// Renders `base` + encoded params; borrows when param-less.
 pub(crate) fn build_handshake_host<'a>(
     base: &'a str,
     params: &'a [(String, String)],
@@ -195,8 +188,8 @@ pub(crate) fn build_handshake_host<'a>(
     Cow::Owned(out)
 }
 
-/// One vanilla-`URLEncoder`-compatible component, appended chunk-free:
-/// `A-Za-z0-9 - _ . *` raw, space as `+`, UTF-8 bytes as `%XX` (uppercase).
+/// Appends one encoded component: `A-Za-z0-9 - _ . *` raw, space as `+`,
+/// UTF-8 bytes as uppercase `%XX`.
 #[inline]
 fn append_encoded(out: &mut String, s: &str) {
     for &b in s.as_bytes() {
@@ -207,114 +200,100 @@ fn append_encoded(out: &mut String, s: &str) {
             b' ' => out.push('+'),
             _ => {
                 out.push('%');
-                out.push(HEXD[(b >> 4) as usize] as char);
-                out.push(HEXD[(b & 0xF) as usize] as char);
+                out.push(HEX_DIGITS[(b >> 4) as usize] as char);
+                out.push(HEX_DIGITS[(b & 0xF) as usize] as char);
             }
         }
     }
 }
 
-/// Merges every param source into the final handshake host.
+/// Builds the final handshake host from every param source.
 ///
-/// Source order on the wire: `ip` params, `set_hostname` params, builder
-/// params, then auto `_o` last. `_id` is the exception: the highest-priority
-/// source (builder > `set_hostname` > `ip`) wins and lower ones are dropped
-/// (logged). A manually provided `_o` is kept as-is with a `debug!` note —
-/// vanilla itself would overwrite it with the true origin, but a pinger
-/// keeps the override for diagnostics; pass nothing manual for
-/// vanilla-identical bytes.
-///
-/// `srv_base` is `Some` only on an SRV hit; without it no `_o` is added.
-/// `original_port` is the caller-provided port used for the `_o` value.
-/// When `send_srv_origin` is set, `_o` is appended on every SRV hit
-/// (vanilla 26.4 parity). Builder keys starting with `_` (other than `_id`) are rejected here so
-/// the infallible builder can stay `-> Self`.
+/// Wire order: address params, forced-host params, builder params, then
+/// auto `_o` last. `_id` is the exception: the highest-priority source
+/// (builder > forced host > address) wins, shadowed copies are dropped. A
+/// manual `_o` is always kept as-is, never overwritten. `_`-prefixed
+/// builder keys (other than `_id`) are rejected here so the builder can
+/// stay infallible.
 pub(crate) fn finalize_handshake_host<'a>(
-    ip: &'a HostInput,
-    srv_base: Option<&'a str>,
-    hostname: Option<&'a HostInput>,
-    extra: &'a [(String, String)],
+    address: &'a HostInput,
+    srv_name: Option<&'a str>,
+    forced_host: Option<&'a HostInput>,
+    builder_params: &'a [(String, String)],
     send_srv_origin: bool,
-    original_port: u16,
+    typed_port: u16,
 ) -> Result<Cow<'a, str>, PingError> {
-    let base: &'a str = match (&hostname, srv_base) {
+    let base: &'a str = match (&forced_host, srv_name) {
         (Some(h), _) => h.base.as_str(),
         (None, Some(s)) => s,
-        (None, None) => ip.base.as_str(),
+        (None, None) => address.base.as_str(),
     };
 
-    for (key, _) in extra {
+    for (key, _) in builder_params {
         if key != ID_KEY && key.starts_with('_') {
             return Err(PingError::InvalidConnectionProperty(key.clone()));
         }
     }
 
-    let winner = winning_id(ip, hostname, extra);
-    let host_params = hostname.map(|h| h.params.as_slice()).unwrap_or(&[]);
-    let any_params = !ip.params.is_empty() || !host_params.is_empty() || !extra.is_empty();
-    let any_origin = ip
+    let winner = winning_id(address, forced_host, builder_params);
+    let forced_params = forced_host.map(|h| h.params.as_slice()).unwrap_or(&[]);
+    let any_params =
+        !address.params.is_empty() || !forced_params.is_empty() || !builder_params.is_empty();
+    let any_origin = address
         .params
         .iter()
-        .chain(host_params)
-        .chain(extra)
+        .chain(forced_params)
+        .chain(builder_params)
         .any(|(k, _)| k == ORIGIN_KEY);
 
-    let auto_origin = send_srv_origin && srv_base.is_some() && !any_origin;
+    // Off by default: some exact-match frontends reject any suffixed
+    // host (fleet-proven), so plain pings keep the legacy wire shape.
+    let auto_origin = send_srv_origin && srv_name.is_some() && !any_origin;
     if !any_params && !auto_origin {
         return Ok(Cow::Borrowed(base));
     }
 
     let mut merged: Vec<(String, String)> =
-        Vec::with_capacity(ip.params.len() + host_params.len() + extra.len() + 1);
-
-    // `true` once the winning `_id` has been emitted.
-    let mut id_done = winner.is_none();
-    let mut push_filtered = |params: &'a [(String, String)]| {
-        for (k, v) in params {
-            if k == ID_KEY {
-                let is_winner =
-                    !id_done && winner.is_some_and(|(wk, wv)| wk == k.as_str() && wv == v.as_str());
-                if is_winner {
-                    merged.push((k.clone(), v.clone()));
-                    id_done = true;
-                } else {
-                    debug!("handshake params: dropping shadowed _id={v}");
-                }
-                continue;
-            }
-            merged.push((k.clone(), v.clone()));
-        }
-    };
-    push_filtered(ip.params.as_slice());
-    push_filtered(host_params);
-    push_filtered(extra);
+        Vec::with_capacity(address.params.len() + forced_params.len() + builder_params.len() + 1);
+    let is_winner = |k: &str, v: &str| winner == Some((k, v));
+    for params in [address.params.as_slice(), forced_params, builder_params] {
+        merged.extend(
+            params
+                .iter()
+                .filter(|(k, v)| *k != ID_KEY || is_winner(k, v))
+                .cloned(),
+        );
+    }
 
     if auto_origin {
         merged.push((
             ORIGIN_KEY.to_owned(),
-            format!("{}:{original_port}", ip.base),
+            format!("{}:{typed_port}", address.base),
         ));
     }
 
     Ok(Cow::Owned(build_handshake_host(base, &merged).into_owned()))
 }
 
-/// Returns the winning `(key, value)` for `_id`, if any source provides one.
+/// The winning `_id` value: builder first, then forced host, then address;
+/// last occurrence wins within a source, mirroring vanilla.
 fn winning_id<'a>(
-    ip: &'a HostInput,
-    hostname: Option<&'a HostInput>,
-    extra: &'a [(String, String)],
+    address: &'a HostInput,
+    forced_host: Option<&'a HostInput>,
+    builder_params: &'a [(String, String)],
 ) -> Option<(&'a str, &'a str)> {
-    if let Some((k, v)) = extra.iter().rev().find(|(k, _)| k == ID_KEY) {
+    if let Some((k, v)) = builder_params.iter().rev().find(|(k, _)| k == ID_KEY) {
         return Some((k.as_str(), v.as_str()));
     }
-    if let Some(h) = hostname
-        && let Some((k, v)) = h.params.iter().find(|(k, _)| k == ID_KEY)
+    if let Some(h) = forced_host
+        && let Some((k, v)) = h.params.iter().rev().find(|(k, _)| k == ID_KEY)
     {
         return Some((k.as_str(), v.as_str()));
     }
-    ip.params
+    address
+        .params
         .iter()
+        .rev()
         .find(|(k, _)| k == ID_KEY)
         .map(|(k, v)| (k.as_str(), v.as_str()))
 }

@@ -43,13 +43,13 @@ impl MinecraftPinger {
         debug!("Pinging server {}:{}", ip, port);
 
         let params_enabled = config.handshake_params_enabled();
-        let ip_input = if params_enabled {
+        let parsed_ip = if params_enabled {
             Some(parse_host_input(ip)?)
         } else {
             None
         };
 
-        let dns_host = ip_input.as_ref().map_or(ip, |input| input.base.as_str());
+        let dns_host = parsed_ip.as_ref().map_or(ip, |input| input.base.as_str());
 
         let (hostname, addrs) = timeout_at(
             deadline,
@@ -69,11 +69,11 @@ impl MinecraftPinger {
 
         let start_time = Instant::now();
 
-        // Merge order on the wire: `ip` params, `set_hostname` params,
-        // builder params, auto `_o` last. On SRV hits the resolved name
-        // becomes the base. Legacy mode sends the pre-26.4 verbatim host.
-        // (Parsed outside the branch so the merged `Cow` can borrow it.)
-        let parsed_override = if params_enabled {
+        // Merge order on the wire: address, forced host, builder, auto
+        // `_o` last; SRV target becomes the base. Disabled mode sends the
+        // pre-26.4 verbatim host.
+        // Hoisted so the merged `Cow` can borrow it.
+        let forced = if params_enabled {
             config
                 .hostname()
                 .as_deref()
@@ -85,9 +85,9 @@ impl MinecraftPinger {
 
         let handshake_host: Cow<'_, str> = if params_enabled {
             finalize_handshake_host(
-                ip_input.as_ref().expect("parsed when enabled"),
+                parsed_ip.as_ref().expect("parsed when enabled"),
                 hostname.as_deref(),
-                parsed_override.as_ref(),
+                forced.as_ref(),
                 config.connection_params(),
                 config.send_srv_origin(),
                 port,
