@@ -1,11 +1,10 @@
 use crate::MinecraftPinger;
 use crate::bedrock::model::BedrockPing;
 use crate::bedrock::protocol::{create_ping, read_response};
-use crate::common::dns::resolve_filtered_addrs;
+use crate::common::dns::{ServerAddr, resolve_filtered_addrs};
 use crate::config::PingConfig;
 use crate::error::PingError;
 use log::debug;
-use std::net::SocketAddr;
 use std::time::Instant;
 use tokio::net::UdpSocket;
 use tokio::time::{Instant as TokioInstant, timeout_at};
@@ -35,14 +34,14 @@ impl MinecraftPinger {
     ) -> Result<BedrockPing, PingError> {
         debug!("Pinging bedrock server {}:{}", ip, port);
 
-        let (_, addrs) = timeout_at(
+        let servers = timeout_at(
             deadline,
             resolve_filtered_addrs(self, ip, port, "udp", config.ip_filter()),
         )
         .await??;
 
         let socket = UdpSocket::bind("0.0.0.0:0").await?;
-        Self::exchange(&socket, &addrs, deadline).await
+        Self::exchange(&socket, &servers, deadline).await
     }
 
     /// Pings a Bedrock server through a caller-provided UDP socket.
@@ -75,22 +74,22 @@ impl MinecraftPinger {
     ) -> Result<BedrockPing, PingError> {
         debug!("Pinging bedrock server {}:{} (shared socket)", ip, port);
 
-        let (_, addrs) = timeout_at(
+        let servers = timeout_at(
             deadline,
             resolve_filtered_addrs(self, ip, port, "udp", config.ip_filter()),
         )
         .await??;
 
-        Self::exchange(socket, &addrs, deadline).await
+        Self::exchange(socket, &servers, deadline).await
     }
 
     async fn exchange(
         socket: &UdpSocket,
-        addrs: &[SocketAddr],
+        servers: &[ServerAddr],
         deadline: TokioInstant,
     ) -> Result<BedrockPing, PingError> {
         let start_time = Instant::now();
-        let target = addrs.first().copied().ok_or(PingError::ConnectionRefused)?;
+        let target = servers.first().ok_or(PingError::ConnectionRefused)?.addr;
 
         timeout_at(deadline, socket.send_to(&create_ping()?, target))
             .await?

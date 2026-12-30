@@ -1,5 +1,5 @@
 use crate::MinecraftPinger;
-use crate::common::dns::resolve_filtered_addrs;
+use crate::common::dns::{ServerAddr, resolve_filtered_addrs};
 use crate::common::protocol::read_string;
 use crate::error::PingError;
 use crate::java::config::JavaPingConfig;
@@ -50,24 +50,15 @@ impl MinecraftPinger {
 
         let dns_host = parsed_ip.as_ref().map_or(ip, |input| input.base.as_str());
 
-        let (hostname, addrs) = timeout_at(
+        let servers = timeout_at(
             deadline,
             resolve_filtered_addrs(self, dns_host, port, "tcp", config.common().ip_filter()),
         )
         .await??;
 
-        let mut stream = timeout_at(deadline, TcpStream::connect(&addrs[..]))
-            .await?
-            .map_err(|e| {
-                debug!("Connection error: {}", e);
-                PingError::ConnectionRefused
-            })?;
+        let (mut stream, server) = timeout_at(deadline, connect_first(&servers)).await??;
         let _ = stream.set_nodelay(true);
-
-        let connected_addr = stream.peer_addr().ok();
-        debug!("Stream connected to {:?}", connected_addr);
-
-        let handshake_port = connected_addr.map(|a| a.port()).unwrap_or(port);
+        debug!("Stream connected to {}", server.addr);
 
         let start_time = Instant::now();
 
@@ -88,7 +79,7 @@ impl MinecraftPinger {
         let handshake_host: Cow<'_, str> = if params_enabled {
             finalize_handshake_host(
                 parsed_ip.as_ref().expect("parsed when enabled"),
-                hostname.as_deref(),
+                server.srv_name.as_deref(),
                 forced.as_ref(),
                 config.connection_params(),
                 config.send_srv_origin(),
@@ -99,7 +90,7 @@ impl MinecraftPinger {
                 config
                     .hostname()
                     .as_deref()
-                    .or(hostname.as_deref())
+                    .or(server.srv_name.as_deref())
                     .unwrap_or(ip),
             )
         };
@@ -114,7 +105,7 @@ impl MinecraftPinger {
         write_ping_handshake(
             &mut buffer,
             &handshake_host,
-            &handshake_port,
+            &server.addr.port(),
             &config.protocol_version(),
         )?;
         write_ping_request(&mut buffer);
@@ -132,9 +123,21 @@ impl MinecraftPinger {
 
         let mut ping = parse_status(&json, config)?;
         ping.latency = latency;
-        ping.connected_addr = connected_addr;
+        ping.connected_addr = Some(server.addr);
         Ok(ping)
     }
+}
+
+/// Tries the addresses in order and returns the first that accepts, so the
+/// handshake can carry the SRV name of the server actually reached.
+async fn connect_first(servers: &[ServerAddr]) -> Result<(TcpStream, &ServerAddr), PingError> {
+    for server in servers {
+        match TcpStream::connect(server.addr).await {
+            Ok(stream) => return Ok((stream, server)),
+            Err(e) => debug!("Connection to {} failed: {}", server.addr, e),
+        }
+    }
+    Err(PingError::ConnectionRefused)
 }
 
 fn parse_status(json: &str, config: &JavaPingConfig) -> Result<JavaPing, PingError> {
@@ -247,6 +250,31 @@ mod tests {
         let handshake = captured.lock().unwrap().pop().unwrap();
         assert_eq!(handshake.2, port);
         handshake
+    }
+
+    #[tokio::test]
+    async fn connect_first_returns_the_server_reached() {
+        let named = |addr, name: &str| ServerAddr {
+            addr,
+            srv_name: Some(name.to_string()),
+        };
+        let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mc1 = named(listener1.local_addr().unwrap(), "mc1.example.com");
+        let mc2 = named(listener2.local_addr().unwrap(), "mc2.example.com");
+        // Nothing can listen on port 0.
+        let down = named("127.0.0.1:0".parse().unwrap(), "down.example.com");
+
+        let both_up = [mc1.clone(), mc2.clone()];
+        assert_eq!(connect_first(&both_up).await.unwrap().1, &mc1);
+
+        let first_down = [down.clone(), mc2.clone()];
+        assert_eq!(connect_first(&first_down).await.unwrap().1, &mc2);
+
+        assert!(matches!(
+            connect_first(&[down]).await,
+            Err(PingError::ConnectionRefused)
+        ));
     }
 
     #[test]
