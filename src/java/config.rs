@@ -3,8 +3,8 @@ use std::time::Duration;
 
 /// Java-edition ping settings: common [`PingConfig`] plus handshake options.
 ///
-/// The `skip_*` flags avoid parsing (and allocating) the heaviest
-/// payload fields — useful for fleet scans that only need
+/// The `skip_*` flags drop the heaviest payload fields from the result —
+/// useful for fleet scans that keep many results in memory and only need
 /// online/max counts and the MOTD.
 ///
 /// 26.4 handshake params (`id@host`, `host?key=value`) are parsed and
@@ -45,13 +45,13 @@ impl JavaPingConfig {
         &self.hostname
     }
 
-    /// When `true`, the `favicon` field is skipped while parsing
-    /// (saves a ~20–130 KB base64 allocation per server).
+    /// When `true`, `favicon` is dropped from the result
+    /// (~20–130 KB of base64 per server).
     pub fn skip_favicon(&self) -> bool {
         self.skip_favicon
     }
 
-    /// When `true`, the `players.sample` list is skipped while parsing.
+    /// When `true`, the `players.sample` list is dropped from the result.
     pub fn skip_sample(&self) -> bool {
         self.skip_sample
     }
@@ -152,13 +152,13 @@ impl JavaPingConfigBuilder {
         self
     }
 
-    /// Skips the `favicon` field while parsing.
+    /// Drops the `favicon` field from the result.
     pub fn skip_favicon(mut self) -> Self {
         self.skip_favicon = true;
         self
     }
 
-    /// Skips the `players.sample` list while parsing.
+    /// Drops the `players.sample` list from the result.
     pub fn skip_sample(mut self) -> Self {
         self.skip_sample = true;
         self

@@ -82,8 +82,9 @@ async fn main() {
 
 ### Fleet scans: skip heavy fields (Java)
 
-The `favicon` (base64, ~20–130 KB) and the player `sample` list dominate
-parsing cost. Skip what you don't display:
+The `favicon` (base64, ~20–130 KB) and the player `sample` list are the
+heaviest fields of a result. Drop what you don't display, so it does not
+stay in memory:
 
 ```rust
 let java_config = JavaPingConfig::from(&config)
@@ -129,8 +130,8 @@ Created using `JavaPingConfig::from(&config)` or `JavaPingConfig::builder()`.
 |----------------|------|-------------|
 | `set_protocol_version` | `i32` | Protocol ID sent in the handshake. |
 | `set_hostname` | `Option<String>` | Override the hostname sent in the handshake (defaults to the IP provided). `?`/`@` params inside are parsed and merged like the `ip` argument. |
-| `skip_favicon` | `self` | Skip parsing the `favicon` field (saves a ~20–130 KB allocation per server). |
-| `skip_sample` | `self` | Skip parsing the `players.sample` list. |
+| `skip_favicon` | `self` | Drop the `favicon` field from the result (~20–130 KB per server). |
+| `skip_sample` | `self` | Drop the `players.sample` list from the result. |
 | `set_connection_id` | `impl Into<String>` | 26.4 connection id (`_id` param), matched against `allowed-connection-ids`. Prefer over hand-writing `?_id=...`. |
 | `set_connection_property` | `(impl Into<String>, impl Into<String>)` | Extra 26.4 `?key=value` property (vanilla-encoded). `_`-prefixed keys are rejected. |
 | `set_connection_properties` | `impl IntoIterator<Item = (String, String)>` | Several connection properties at once (order preserved). |
@@ -174,7 +175,6 @@ reader lost the race, the new bulk reader gets the payload first), versus
 |---|---|---|
 | Full ping path (framing + Bedrock + serde + MOTD text) | 4524 B / 51 blocks per iter | **2420 B / 28 blocks (−46 %)** |
 | Serde status parse | 2491 B / 25 blocks per parse | **1245 B / 12 blocks (−50 %)** |
-| Serde parse with `skip_favicon` + `skip_sample` | n/a | **900 B / 9 blocks per parse** |
 
 ## 🚨 Error Handling
 

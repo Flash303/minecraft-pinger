@@ -4,11 +4,10 @@ use crate::common::protocol::read_string;
 use crate::error::PingError;
 use crate::java::config::JavaPingConfig;
 use crate::java::handshake::{MAX_HANDSHAKE_HOST_LEN, finalize_handshake_host, parse_host_input};
-use crate::java::model::{JavaPing, PlayerInfo, RawJavaPing};
+use crate::java::model::JavaPing;
 use crate::java::protocol::{read_packet, write_ping_handshake, write_ping_request};
 use bytes::BytesMut;
 use log::debug;
-use serde::de::IgnoredAny;
 use std::borrow::Cow;
 use std::time::Instant;
 use tokio::io::AsyncWriteExt;
@@ -131,26 +130,24 @@ impl MinecraftPinger {
         let json = read_string(&mut packet.data)?;
         let latency = start_time.elapsed().as_millis() as u32;
 
-        let mut as_res: JavaPing = match (config.skip_favicon(), config.skip_sample()) {
-            (false, false) => serde_json::from_str(&json)?,
-            (true, false) => serde_json::from_str::<
-                RawJavaPing<Option<IgnoredAny>, Option<Vec<PlayerInfo>>>,
-            >(&json)?
-            .into(),
-            (false, true) => {
-                serde_json::from_str::<RawJavaPing<Option<String>, Option<IgnoredAny>>>(&json)?
-                    .into()
-            }
-            (true, true) => {
-                serde_json::from_str::<RawJavaPing<Option<IgnoredAny>, Option<IgnoredAny>>>(&json)?
-                    .into()
-            }
-        };
-
-        as_res.latency = latency;
-        as_res.connected_addr = connected_addr;
-        Ok(as_res)
+        let mut ping = parse_status(&json, config)?;
+        ping.latency = latency;
+        ping.connected_addr = connected_addr;
+        Ok(ping)
     }
+}
+
+fn parse_status(json: &str, config: &JavaPingConfig) -> Result<JavaPing, PingError> {
+    let mut ping: JavaPing = serde_json::from_str(json)?;
+    if config.skip_favicon() {
+        ping.favicon = None;
+    }
+    if config.skip_sample()
+        && let Some(players) = &mut ping.players
+    {
+        players.sample = None;
+    }
+    Ok(ping)
 }
 
 #[cfg(test)]
@@ -250,6 +247,37 @@ mod tests {
         let handshake = captured.lock().unwrap().pop().unwrap();
         assert_eq!(handshake.2, port);
         handshake
+    }
+
+    #[test]
+    fn parse_status_drops_only_skipped_fields() {
+        const WITH_PLAYERS: &str = r#"{"version":{"name":"26.4","protocol":778},"players":{"online":3,"max":20,"sample":[{"name":"Player1","id":"uuid1"}]},"description":"Test","favicon":"icon","contact":"discord.gg/example"}"#;
+        const WITHOUT_PLAYERS: &str = r#"{"version":{"name":"26.4","protocol":778},"description":"Test","favicon":"icon","contact":"discord.gg/example"}"#;
+
+        for (skip_favicon, skip_sample) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let mut builder = JavaPingConfig::builder();
+            if skip_favicon {
+                builder = builder.skip_favicon();
+            }
+            if skip_sample {
+                builder = builder.skip_sample();
+            }
+            let config = builder.build();
+
+            for body in [WITH_PLAYERS, WITHOUT_PLAYERS] {
+                let ping = parse_status(body, &config).unwrap();
+                assert_eq!(ping.favicon.is_none(), skip_favicon);
+                assert_eq!(ping.version.name, "26.4");
+                assert_eq!(ping.contact.as_deref(), Some("discord.gg/example"));
+                assert_eq!(ping.players.is_some(), body == WITH_PLAYERS);
+                if let Some(players) = ping.players {
+                    assert_eq!(players.online, 3);
+                    assert_eq!(players.sample.is_none(), skip_sample);
+                }
+            }
+        }
     }
 
     #[tokio::test]
