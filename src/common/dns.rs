@@ -11,8 +11,7 @@ use crate::MinecraftPinger;
 use crate::common::ip_filter::IpFilter;
 use crate::error::PingError;
 
-/// An address to connect to, with the name of the SRV target it comes from.
-/// The name is `None` without SRV, or when the target is a bare IP.
+// name is `None` without SRV, or when the target is a bare IP.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ServerAddr {
     pub addr: SocketAddr,

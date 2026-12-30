@@ -3,12 +3,13 @@ use crate::common::protocol::{
 };
 use crate::error::PingError;
 use crate::error::PingError::ReadPacket;
-use crate::java::handshake::MAX_HANDSHAKE_HOST_LEN;
 use bytes::{Buf, BufMut, BytesMut};
 use log::debug;
 use tokio::io::AsyncReadExt;
 
 const MAX_PACKET_SIZE: usize = 1 << 20;
+/// Vanilla limit since 26.4 (was 255).
+const MAX_HANDSHAKE_HOST_LEN: usize = 1024;
 
 // Packets
 pub(crate) fn write_ping_handshake(

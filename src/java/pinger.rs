@@ -3,12 +3,11 @@ use crate::common::dns::{ServerAddr, resolve_filtered_addrs};
 use crate::common::protocol::read_string;
 use crate::error::PingError;
 use crate::java::config::JavaPingConfig;
-use crate::java::handshake::{MAX_HANDSHAKE_HOST_LEN, finalize_handshake_host, parse_host_input};
+use crate::java::handshake::{build_handshake_host, read_host};
 use crate::java::model::JavaPing;
 use crate::java::protocol::{read_packet, write_ping_handshake, write_ping_request};
 use bytes::BytesMut;
 use log::debug;
-use std::borrow::Cow;
 use std::time::Instant;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -41,18 +40,17 @@ impl MinecraftPinger {
     ) -> Result<JavaPing, PingError> {
         debug!("Pinging server {}:{}", ip, port);
 
-        let params_enabled = config.handshake_params_enabled();
-        let parsed_ip = if params_enabled {
-            Some(parse_host_input(ip)?)
-        } else {
-            None
-        };
-
-        let dns_host = parsed_ip.as_ref().map_or(ip, |input| input.base.as_str());
+        let typed_host = read_host(ip, config)?;
 
         let servers = timeout_at(
             deadline,
-            resolve_filtered_addrs(self, dns_host, port, "tcp", config.common().ip_filter()),
+            resolve_filtered_addrs(
+                self,
+                &typed_host.base,
+                port,
+                "tcp",
+                config.common().ip_filter(),
+            ),
         )
         .await??;
 
@@ -62,45 +60,8 @@ impl MinecraftPinger {
 
         let start_time = Instant::now();
 
-        // Merge order on the wire: address, forced host, builder, auto
-        // `_o` last; SRV target becomes the base. Disabled mode sends the
-        // pre-26.4 verbatim host.
-        // Hoisted so the merged `Cow` can borrow it.
-        let forced = if params_enabled {
-            config
-                .hostname()
-                .as_deref()
-                .map(parse_host_input)
-                .transpose()?
-        } else {
-            None
-        };
-
-        let handshake_host: Cow<'_, str> = if params_enabled {
-            finalize_handshake_host(
-                parsed_ip.as_ref().expect("parsed when enabled"),
-                server.srv_name.as_deref(),
-                forced.as_ref(),
-                config.connection_params(),
-                config.send_srv_origin(),
-                port,
-            )?
-        } else {
-            Cow::Borrowed(
-                config
-                    .hostname()
-                    .as_deref()
-                    .or(server.srv_name.as_deref())
-                    .unwrap_or(ip),
-            )
-        };
-
-        if handshake_host.len() > MAX_HANDSHAKE_HOST_LEN {
-            return Err(PingError::HandshakeHostTooLong {
-                len: handshake_host.len(),
-            });
-        }
-
+        let handshake_host =
+            build_handshake_host(&typed_host, port, server.srv_name.as_deref(), config)?;
         let mut buffer = BytesMut::with_capacity(256);
         write_ping_handshake(
             &mut buffer,
