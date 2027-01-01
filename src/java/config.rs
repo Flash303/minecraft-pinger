@@ -118,13 +118,13 @@ impl JavaPingConfigBuilder {
         self
     }
 
-    /// Leaves `favicon` out of the result.
+    /// Ignores `favicon`, without allocating it.
     pub fn skip_favicon(mut self) -> Self {
         self.config.skip_favicon = true;
         self
     }
 
-    /// Leaves `players.sample` out of the result.
+    /// Ignores `players.sample`, without allocating it.
     pub fn skip_sample(mut self) -> Self {
         self.config.skip_sample = true;
         self

@@ -1,5 +1,5 @@
 use crate::common::protocol::{
-    CONTINUATION_BIT, MAX_VAR_INT_LEN, read_var_int, write_string, write_var_int,
+    CONTINUATION_BIT, MAX_VAR_INT_LEN, read_var_int, var_int_len, write_string, write_var_int,
 };
 use crate::error::PingError;
 use bytes::{BufMut, BytesMut};
@@ -12,11 +12,15 @@ const HANDSHAKE_PACKET_ID: u8 = 0x00;
 const STATUS_REQUEST_PACKET_ID: u8 = 0x00;
 const STATUS_STATE: i32 = 1;
 
+const PACKET_ID_LEN: usize = 1;
+const PORT_LEN: usize = 2;
+
 pub(crate) struct Packet {
     pub id: i32,
     pub data: BytesMut,
 }
 
+/// Writes both packets in a single buffer, to allocate only once.
 pub(crate) fn build_status_request(
     host: &str,
     port: u16,
@@ -26,15 +30,21 @@ pub(crate) fn build_status_request(
         return Err(PingError::HandshakeHostTooLong { len: host.len() });
     }
 
-    let mut handshake = BytesMut::new();
-    handshake.put_u8(HANDSHAKE_PACKET_ID);
-    write_var_int(&mut handshake, protocol_version);
-    write_string(&mut handshake, host);
-    handshake.put_u16(port);
-    write_var_int(&mut handshake, STATUS_STATE);
+    let handshake_len = PACKET_ID_LEN
+        + var_int_len(protocol_version)
+        + var_int_len(host.len() as i32)
+        + host.len()
+        + PORT_LEN
+        + var_int_len(STATUS_STATE);
 
-    let mut request = BytesMut::new();
-    write_packet(&mut request, &handshake);
+    let mut request = BytesMut::with_capacity(256);
+    write_var_int(&mut request, handshake_len as i32);
+    request.put_u8(HANDSHAKE_PACKET_ID);
+    write_var_int(&mut request, protocol_version);
+    write_string(&mut request, host);
+    request.put_u16(port);
+    write_var_int(&mut request, STATUS_STATE);
+
     write_packet(&mut request, &[STATUS_REQUEST_PACKET_ID]);
     Ok(request)
 }
@@ -100,6 +110,21 @@ mod tests {
         let handshake = b"\x0c\x00\x8a\x06\x05mc.fr\x63\xdd\x01";
         let status_request = b"\x01\x00";
         assert_eq!(request, [&handshake[..], status_request].concat());
+    }
+
+    #[tokio::test]
+    async fn test_build_status_request_announces_the_right_lengths() {
+        for host_len in [0, 1, 117, 118, 127, 128, 250, MAX_HANDSHAKE_HOST_LEN] {
+            for protocol_version in [-1, 0, 127, 128, 778] {
+                let host = "a".repeat(host_len);
+                let request = build_status_request(&host, 25565, protocol_version).unwrap();
+                let (_, mut after_handshake) = request.split_at(request.len() - 2);
+                assert_eq!(read_packet(&mut after_handshake).await.unwrap().id, 0);
+
+                let handshake = read_packet(&mut &request[..]).await.unwrap();
+                assert!(handshake.data.ends_with(b"\x63\xdd\x01"));
+            }
+        }
     }
 
     #[test]

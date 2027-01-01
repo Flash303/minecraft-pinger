@@ -83,8 +83,8 @@ async fn main() {
 ### Fleet scans: skip heavy fields (Java)
 
 The `favicon` (usually 3 to 18 KB) and the player `sample` list are the
-heaviest fields of a result. Drop what you don't display, so it does not
-stay in memory:
+heaviest fields of a result. Skip what you don't display, so it is never
+allocated:
 
 ```rust
 let java_config = JavaPingConfig::from(&config)
@@ -130,8 +130,8 @@ Created using `JavaPingConfig::from(&config)` or `JavaPingConfig::builder()`.
 |----------------|------|-------------|
 | `set_protocol_version` | `i32` | Protocol ID sent in the handshake. |
 | `set_hostname` | `Option<String>` | Override the hostname sent in the handshake (defaults to the SRV target reached, or to the `ip` argument). `?`/`@` params inside are parsed and merged like the `ip` argument. |
-| `skip_favicon` | `self` | Drop the `favicon` field from the result (usually 3 to 18 KB). |
-| `skip_sample` | `self` | Drop the `players.sample` list from the result. |
+| `skip_favicon` | `self` | Ignore the `favicon` field, without allocating it (usually 3 to 18 KB). |
+| `skip_sample` | `self` | Ignore the `players.sample` list, without allocating it. |
 | `set_connection_id` | `impl Into<String>` | 26.4 connection id (`_id` param), matched against `allowed-connection-ids`. Prefer over hand-writing `?_id=...`. |
 | `set_connection_property` | `(impl Into<String>, impl Into<String>)` | Extra 26.4 `?key=value` property (vanilla-encoded). `_`-prefixed keys are rejected. |
 | `set_connection_properties` | `impl IntoIterator<Item = (String, String)>` | Several connection properties at once (order preserved). |

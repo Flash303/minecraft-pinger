@@ -6,6 +6,7 @@ use crate::java::config::JavaPingConfig;
 use crate::java::handshake::{build_handshake_host, read_host};
 use crate::java::model::JavaPing;
 use crate::java::protocol::{build_status_request, read_packet};
+use crate::java::status::parse_status;
 use log::debug;
 use std::time::Instant;
 use tokio::io::AsyncWriteExt;
@@ -37,7 +38,7 @@ impl MinecraftPinger {
 
         let typed_host = read_host(ip, config)?;
         let ip_filter = config.common().ip_filter();
-        let servers = resolve_servers(self, &typed_host.hostname, port, "tcp", ip_filter).await?;
+        let servers = resolve_servers(self, typed_host.hostname, port, "tcp", ip_filter).await?;
 
         let (mut stream, server) = connect_first(&servers).await?;
         let _ = stream.set_nodelay(true);
@@ -83,19 +84,6 @@ async fn request_status(stream: &mut TcpStream, request: &[u8]) -> Result<String
     let mut response = read_packet(stream).await?;
     debug!("Received packet with id {}", response.id);
     read_last_string(&mut response.data)
-}
-
-fn parse_status(status: &str, config: &JavaPingConfig) -> Result<JavaPing, PingError> {
-    let mut ping: JavaPing = serde_json::from_str(status)?;
-    if config.skip_favicon() {
-        ping.favicon = None;
-    }
-    if config.skip_sample()
-        && let Some(players) = &mut ping.players
-    {
-        players.sample = None;
-    }
-    Ok(ping)
 }
 
 #[cfg(test)]
@@ -232,36 +220,5 @@ mod tests {
             connect_first(&[unreachable]).await,
             Err(PingError::ConnectionRefused)
         ));
-    }
-
-    #[test]
-    fn parse_status_drops_only_skipped_fields() {
-        const WITH_PLAYERS: &str = r#"{"version":{"name":"26.4","protocol":778},"players":{"online":3,"max":20,"sample":[{"name":"Player1","id":"uuid1"}]},"description":"Test","favicon":"icon","contact":"discord.gg/example"}"#;
-        const WITHOUT_PLAYERS: &str = r#"{"version":{"name":"26.4","protocol":778},"description":"Test","favicon":"icon","contact":"discord.gg/example"}"#;
-
-        for (skip_favicon, skip_sample) in
-            [(false, false), (true, false), (false, true), (true, true)]
-        {
-            let mut builder = JavaPingConfig::builder();
-            if skip_favicon {
-                builder = builder.skip_favicon();
-            }
-            if skip_sample {
-                builder = builder.skip_sample();
-            }
-            let config = builder.build();
-
-            for body in [WITH_PLAYERS, WITHOUT_PLAYERS] {
-                let ping = parse_status(body, &config).unwrap();
-                assert_eq!(ping.favicon.is_none(), skip_favicon);
-                assert_eq!(ping.version.name, "26.4");
-                assert_eq!(ping.contact.as_deref(), Some("discord.gg/example"));
-                assert_eq!(ping.players.is_some(), body == WITH_PLAYERS);
-                if let Some(players) = ping.players {
-                    assert_eq!(players.online, 3);
-                    assert_eq!(players.sample.is_none(), skip_sample);
-                }
-            }
-        }
     }
 }

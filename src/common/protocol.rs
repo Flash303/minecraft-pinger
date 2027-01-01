@@ -15,6 +15,16 @@ pub(crate) fn write_var_int(buffer: &mut BytesMut, value: i32) {
     buffer.put_u8(remaining as u8);
 }
 
+pub(crate) fn var_int_len(value: i32) -> usize {
+    let mut remaining = value as u32;
+    let mut length = 1;
+    while remaining & NEXT_BYTE_MASK != 0 {
+        remaining >>= 7;
+        length += 1;
+    }
+    length
+}
+
 pub(crate) fn read_var_int(buffer: &mut impl Buf) -> Result<i32, PingError> {
     let mut value = 0;
     for byte_index in 0..MAX_VAR_INT_LEN {
@@ -98,6 +108,7 @@ mod tests {
             let mut buf = BytesMut::new();
             write_var_int(&mut buf, value);
             assert_eq!(buf, encoded, "{value}");
+            assert_eq!(var_int_len(value), encoded.len(), "{value}");
             assert_eq!(read_var_int(&mut buf).unwrap(), value);
         }
     }

@@ -1,26 +1,26 @@
-use std::fmt;
+use std::borrow::Cow;
 
 use super::ID_KEY;
-use super::encoding::{decode, encode};
+use super::encoding::{decode, push_encoded};
 use crate::error::PingError;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct HandshakeHost {
-    pub hostname: String,
+pub(crate) struct HandshakeHost<'a> {
+    pub hostname: &'a str,
     pub params: Vec<(String, String)>,
 }
 
-impl HandshakeHost {
-    pub fn verbatim(raw: &str) -> Self {
+impl<'a> HandshakeHost<'a> {
+    pub fn verbatim(hostname: &'a str) -> Self {
         Self {
-            hostname: raw.to_owned(),
+            hostname,
             params: Vec::new(),
         }
     }
 
     /// Same rules as the vanilla client: the params start at the last `?`, and
     /// the `id@` is not decoded. A host without params is not validated.
-    pub fn parse(raw: &str) -> Result<Self, PingError> {
+    pub fn parse(raw: &'a str) -> Result<Self, PingError> {
         if !raw.contains(['?', '@']) {
             return Ok(Self::verbatim(raw));
         }
@@ -49,24 +49,25 @@ impl HandshakeHost {
         }
         params.extend(parse_query(query)?);
 
-        Ok(Self {
-            hostname: hostname.to_owned(),
-            params,
-        })
+        Ok(Self { hostname, params })
     }
-}
 
-impl fmt::Display for HandshakeHost {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.hostname)?;
+    /// Borrowed without params, so that a usual ping does not copy its host.
+    pub fn encode(&self) -> Cow<'a, str> {
+        if self.params.is_empty() {
+            return Cow::Borrowed(self.hostname);
+        }
+
+        let mut encoded = self.hostname.to_owned();
         for (i, (key, value)) in self.params.iter().enumerate() {
-            let separator = if i == 0 { '?' } else { '&' };
-            write!(f, "{separator}{}", encode(key))?;
+            encoded.push(if i == 0 { '?' } else { '&' });
+            push_encoded(&mut encoded, key);
             if !value.is_empty() {
-                write!(f, "={}", encode(value))?;
+                encoded.push('=');
+                push_encoded(&mut encoded, value);
             }
         }
-        Ok(())
+        Cow::Owned(encoded)
     }
 }
 
@@ -91,7 +92,7 @@ fn has_illegal_char(text: &str, illegal: &[char]) -> bool {
 mod tests {
     use super::*;
 
-    fn parse(raw: &str) -> HandshakeHost {
+    fn parse(raw: &str) -> HandshakeHost<'_> {
         HandshakeHost::parse(raw).unwrap()
     }
 
@@ -145,7 +146,7 @@ mod tests {
     fn test_parse_id_prefix_is_not_decoded() {
         let host = parse("a%20b@host");
         assert_eq!(host.params, params(&[("_id", "a%20b")]));
-        assert_eq!(host.to_string(), "host?_id=a%2520b");
+        assert_eq!(host.encode(), "host?_id=a%2520b");
     }
 
     #[test]
@@ -167,16 +168,16 @@ mod tests {
     }
 
     #[test]
-    fn test_display_without_params() {
-        assert_eq!(
-            HandshakeHost::verbatim("mc.example.com").to_string(),
-            "mc.example.com"
-        );
+    fn test_encode_without_params_does_not_copy() {
+        assert!(matches!(
+            parse("mc.example.com").encode(),
+            Cow::Borrowed("mc.example.com")
+        ));
     }
 
     #[test]
-    fn test_display_roundtrip() {
+    fn test_encode_roundtrip() {
         let raw = "h?region=eu+west&flag&wild=a*b%7E%3A";
-        assert_eq!(parse(raw).to_string(), raw);
+        assert_eq!(parse(raw).encode(), raw);
     }
 }

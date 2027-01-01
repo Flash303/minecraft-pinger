@@ -4,20 +4,26 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_perc
 
 use crate::error::PingError;
 
-const ESCAPED_EXCEPT_SPACE: &AsciiSet = &NON_ALPHANUMERIC
+const ESCAPED: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'_')
     .remove(b'.')
-    .remove(b'*')
-    .remove(b' ');
+    .remove(b'*');
 
-pub(super) fn encode(text: &str) -> String {
-    utf8_percent_encode(text, ESCAPED_EXCEPT_SPACE)
-        .to_string()
-        .replace(' ', "+")
+pub(super) fn push_encoded(output: &mut String, text: &str) {
+    for (i, word) in text.split(' ').enumerate() {
+        if i > 0 {
+            output.push('+');
+        }
+        output.extend(utf8_percent_encode(word, ESCAPED));
+    }
 }
 
 pub(super) fn decode(text: &str) -> Result<String, PingError> {
+    if !text.contains(['+', '%']) {
+        return Ok(text.to_owned());
+    }
+
     let invalid = || PingError::InvalidHostInput("invalid percent-encoding");
 
     let spaced = text.replace('+', " ");
@@ -40,9 +46,16 @@ fn has_valid_escapes(text: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn encode(text: &str) -> String {
+        let mut output = String::new();
+        push_encoded(&mut output, text);
+        output
+    }
+
     #[test]
     fn test_encode_like_vanilla() {
         assert_eq!(encode("eu west"), "eu+west");
+        assert_eq!(encode(" a  b "), "+a++b+");
         assert_eq!(encode("Az09-_.*"), "Az09-_.*");
         assert_eq!(encode("~:&=?+%"), "%7E%3A%26%3D%3F%2B%25");
         assert_eq!(encode("é"), "%C3%A9");

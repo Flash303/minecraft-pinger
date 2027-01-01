@@ -11,6 +11,7 @@ const PACKET_ID_LEN: usize = 1;
 const TIMESTAMP_LEN: usize = 8;
 const GUID_LEN: usize = 8;
 const MAGIC_LEN: usize = 16;
+const PING_LEN: usize = PACKET_ID_LEN + TIMESTAMP_LEN + MAGIC_LEN + GUID_LEN;
 const PONG_HEADER_LEN: usize = PACKET_ID_LEN + TIMESTAMP_LEN + GUID_LEN + MAGIC_LEN;
 
 static NEXT_CLIENT_GUID: AtomicU64 = AtomicU64::new(0);
@@ -21,7 +22,7 @@ pub(crate) fn build_ping() -> Result<BytesMut, PingError> {
         .map_err(|_| PingError::Init("SystemTime before UNIX_EPOCH".into()))?
         .as_millis() as u64;
 
-    let mut ping = BytesMut::new();
+    let mut ping = BytesMut::with_capacity(PING_LEN);
     ping.put_u8(UNCONNECTED_PING_ID);
     ping.put_u64(timestamp);
     ping.put_u128(MAGIC);
@@ -61,7 +62,7 @@ mod tests {
     #[test]
     fn test_build_ping() {
         let ping = build_ping().unwrap();
-        assert_eq!(ping.len(), 33);
+        assert_eq!(ping.len(), PING_LEN);
         assert_eq!(ping[0], 0x01);
         assert_eq!(ping[9..25], MAGIC.to_be_bytes());
     }

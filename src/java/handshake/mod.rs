@@ -7,12 +7,16 @@ mod host;
 use crate::error::PingError;
 use crate::java::config::JavaPingConfig;
 pub(crate) use host::HandshakeHost;
+use std::borrow::Cow;
 
 pub(super) const ID_KEY: &str = "_id";
 /// Address typed by the player, before the SRV lookup.
 const ORIGIN_KEY: &str = "_o";
 
-pub(crate) fn read_host(raw: &str, config: &JavaPingConfig) -> Result<HandshakeHost, PingError> {
+pub(crate) fn read_host<'a>(
+    raw: &'a str,
+    config: &JavaPingConfig,
+) -> Result<HandshakeHost<'a>, PingError> {
     if config.handshake_params_enabled() {
         HandshakeHost::parse(raw)
     } else {
@@ -20,12 +24,12 @@ pub(crate) fn read_host(raw: &str, config: &JavaPingConfig) -> Result<HandshakeH
     }
 }
 
-pub(crate) fn build_handshake_host(
-    typed: &HandshakeHost,
+pub(crate) fn build_handshake_host<'a>(
+    typed: &HandshakeHost<'a>,
     typed_port: u16,
-    srv_name: Option<&str>,
-    config: &JavaPingConfig,
-) -> Result<String, PingError> {
+    srv_name: Option<&'a str>,
+    config: &'a JavaPingConfig,
+) -> Result<Cow<'a, str>, PingError> {
     let forced = config
         .hostname()
         .as_deref()
@@ -33,9 +37,9 @@ pub(crate) fn build_handshake_host(
         .transpose()?;
 
     let hostname = match (&forced, srv_name) {
-        (Some(forced), _) => &forced.hostname,
+        (Some(forced), _) => forced.hostname,
         (None, Some(srv_name)) => srv_name,
-        (None, None) => &typed.hostname,
+        (None, None) => typed.hostname,
     };
     let mut host = HandshakeHost::verbatim(hostname);
 
@@ -52,7 +56,7 @@ pub(crate) fn build_handshake_host(
         }
     }
 
-    Ok(host.to_string())
+    Ok(host.encode())
 }
 
 /// Only the last `_id` is kept: the one with the highest priority.
@@ -92,7 +96,9 @@ mod tests {
     fn build(typed: &str, srv_name: Option<&str>, config: JavaPingConfigBuilder) -> String {
         let config = config.build();
         let typed = read_host(typed, &config).unwrap();
-        build_handshake_host(&typed, 25565, srv_name, &config).unwrap()
+        build_handshake_host(&typed, 25565, srv_name, &config)
+            .unwrap()
+            .into_owned()
     }
 
     #[test]
