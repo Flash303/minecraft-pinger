@@ -23,14 +23,14 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-minecraft-pinger = "1.1.2"
+minecraft-pinger = "1.1.3"
 tokio = { version = "1.0", features = ["full"] }
 ```
 
 > **Note**: Both `java` and `bedrock` features are enabled by default. If you only need one, you can disable the default features:
 > ```toml
 > [dependencies]
-> minecraft-pinger = { version = "1.1.2", default-features = false, features = ["java"] }
+> minecraft-pinger = { version = "1.1.3", default-features = false, features = ["java"] }
 > ```
 
 ## 🚀 Quick Start
@@ -157,23 +157,23 @@ between the versions.
 **Parsing a status** (real responses, favicon included): time and memory
 allocated.
 
-| Server | 0.1.10 | 1.1.2 | now |
+| Server | 0.1.10 | 1.1.2 | 1.1.3 |
 |---|---|---|---|
-| Hypixel (plain text MOTD) | 2.8 µs, 16 KB | 2.8 µs, 16 KB | 2.9 µs, 16 KB |
-| CubeCraft (JSON MOTD) | 46 µs, 68 KB | 13 µs, 22 KB | 15 µs, 24 KB |
-| Minehut (JSON MOTD) | 65 µs, 70 KB | 13 µs, 27 KB | 14 µs, 27 KB |
+| Hypixel (plain text MOTD) | 2.6 µs, 16 KB | 2.6 µs, 16 KB | 2.6 µs, 16 KB |
+| CubeCraft (JSON MOTD) | 39 µs, 68 KB | 11 µs, 22 KB | 12 µs, 24 KB |
+| Minehut (JSON MOTD) | 62 µs, 70 KB | 13 µs, 27 KB | 14 µs, 27 KB |
 
 **Pinging a local server** with a 60-color gradient MOTD:
 
-| | 0.1.10 | 1.1.2 | now |
+| | 0.1.10 | 1.1.2 | 1.1.3 |
 |---|---|---|---|
-| Time | 428 µs | 401 µs | 404 µs |
+| Time | 422 µs | 389 µs | 393 µs |
 | Memory allocated | 90 KB | 40 KB | 43 KB |
 
 **Pinging 500 public servers** (488 Java + 12 Bedrock, 64 at a time, 4 s
 timeout, 10 rounds):
 
-| | 0.1.10 | 1.1.2 | now |
+| | 0.1.10 | 1.1.2 | 1.1.3 |
 |---|---|---|---|
 | All the servers, fastest round | 6.3 s | 6.4 s | 6.3 s |
 | All the servers, mean | 7.9 s | 8.1 s | 7.4 s |
