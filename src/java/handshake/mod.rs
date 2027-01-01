@@ -1,0 +1,198 @@
+//! Since 26.4, the host of the handshake can carry params:
+//! `host?key=value&flag`. `id@host` is a shorthand for `host?_id=id`.
+
+mod encoding;
+mod host;
+
+use crate::error::PingError;
+use crate::java::config::JavaPingConfig;
+pub(crate) use host::HandshakeHost;
+use std::borrow::Cow;
+
+pub(super) const ID_KEY: &str = "_id";
+/// Address typed by the player, before the SRV lookup.
+const ORIGIN_KEY: &str = "_o";
+
+pub(crate) fn read_host<'a>(
+    raw: &'a str,
+    config: &JavaPingConfig,
+) -> Result<HandshakeHost<'a>, PingError> {
+    if config.handshake_params_enabled() {
+        HandshakeHost::parse(raw)
+    } else {
+        Ok(HandshakeHost::verbatim(raw))
+    }
+}
+
+pub(crate) fn build_handshake_host<'a>(
+    typed: &HandshakeHost<'a>,
+    typed_port: u16,
+    srv_name: Option<&'a str>,
+    config: &'a JavaPingConfig,
+) -> Result<Cow<'a, str>, PingError> {
+    let forced = config
+        .hostname()
+        .as_deref()
+        .map(|hostname| read_host(hostname, config))
+        .transpose()?;
+
+    let hostname = match (&forced, srv_name) {
+        (Some(forced), _) => forced.hostname,
+        (None, Some(srv_name)) => srv_name,
+        (None, None) => typed.hostname,
+    };
+    let mut host = HandshakeHost::verbatim(hostname);
+
+    if config.handshake_params_enabled() {
+        check_reserved_keys(config.connection_params())?;
+
+        let forced_params = forced.as_ref().map_or(&[][..], |forced| &forced.params);
+        host.params = merge_params([&typed.params, forced_params, config.connection_params()]);
+
+        let has_origin = host.params.iter().any(|(key, _)| key == ORIGIN_KEY);
+        if config.send_srv_origin() && srv_name.is_some() && !has_origin {
+            let origin = format!("{}:{typed_port}", typed.hostname);
+            host.params.push((ORIGIN_KEY.to_owned(), origin));
+        }
+    }
+
+    Ok(host.encode())
+}
+
+/// Only the last `_id` is kept: the one with the highest priority.
+fn merge_params(sources_by_priority: [&[(String, String)]; 3]) -> Vec<(String, String)> {
+    let params = sources_by_priority.concat();
+    let last_id = params.iter().rposition(|(key, _)| key == ID_KEY);
+
+    params
+        .into_iter()
+        .enumerate()
+        .filter(|(i, (key, _))| key != ID_KEY || Some(*i) == last_id)
+        .map(|(_, param)| param)
+        .collect()
+}
+
+fn check_reserved_keys(params: &[(String, String)]) -> Result<(), PingError> {
+    match params
+        .iter()
+        .find(|(key, _)| key.starts_with('_') && key != ID_KEY)
+    {
+        Some((key, _)) => Err(PingError::InvalidConnectionProperty(key.clone())),
+        None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::java::config::JavaPingConfigBuilder;
+
+    const SRV: Option<&str> = Some("srv.example.net");
+
+    fn builder() -> JavaPingConfigBuilder {
+        JavaPingConfig::builder()
+    }
+
+    fn build(typed: &str, srv_name: Option<&str>, config: JavaPingConfigBuilder) -> String {
+        let config = config.build();
+        let typed = read_host(typed, &config).unwrap();
+        build_handshake_host(&typed, 25565, srv_name, &config)
+            .unwrap()
+            .into_owned()
+    }
+
+    #[test]
+    fn test_hostname_priority() {
+        let forced = || builder().set_hostname(Some("forced.local".to_string()));
+
+        assert_eq!(build("mc.example.com", None, builder()), "mc.example.com");
+        assert_eq!(build("mc.example.com", SRV, builder()), "srv.example.net");
+        assert_eq!(build("mc.example.com", SRV, forced()), "forced.local");
+    }
+
+    #[test]
+    fn test_params_follow_source_order() {
+        let config = builder()
+            .set_hostname(Some("forced.local?_id=x".to_string()))
+            .set_connection_property("region", "eu");
+        assert_eq!(
+            build("h?mode=hardcore", None, config),
+            "forced.local?mode=hardcore&_id=x&region=eu"
+        );
+    }
+
+    #[test]
+    fn test_last_id_wins() {
+        let forced = || builder().set_hostname(Some("h2?_id=forced".to_string()));
+
+        assert_eq!(build("a@h?_id=b", None, builder()), "h?_id=b");
+        assert_eq!(build("h?_id=a&_id=b", None, builder()), "h?_id=b");
+        assert_eq!(build("a@h", None, forced()), "h2?_id=forced");
+        assert_eq!(
+            build("a@h", None, forced().set_connection_id("config")),
+            "h2?_id=config"
+        );
+    }
+
+    #[test]
+    fn test_same_id_is_sent_once() {
+        let config = builder().set_connection_id("alpha");
+        assert_eq!(build("alpha@h", None, config), "h?_id=alpha");
+        assert_eq!(build("a@h?_id=a", None, builder()), "h?_id=a");
+    }
+
+    #[test]
+    fn test_origin_is_opt_in() {
+        let typed = "mc.example.com?_id=alpha";
+        assert_eq!(build(typed, SRV, builder()), "srv.example.net?_id=alpha");
+        assert_eq!(
+            build(typed, SRV, builder().enable_srv_origin()),
+            "srv.example.net?_id=alpha&_o=mc.example.com%3A25565"
+        );
+    }
+
+    #[test]
+    fn test_origin_needs_srv() {
+        let config = builder().enable_srv_origin();
+        assert_eq!(build("mc.example.com", None, config), "mc.example.com");
+    }
+
+    #[test]
+    fn test_manual_origin_is_kept() {
+        let config = builder().enable_srv_origin();
+        assert_eq!(
+            build("mc.example.com?_o=keep", SRV, config),
+            "srv.example.net?_o=keep"
+        );
+    }
+
+    #[test]
+    fn test_reserved_config_key_is_rejected() {
+        let config = builder().set_connection_property("_admin", "x").build();
+        let typed = read_host("mc.example.com", &config).unwrap();
+        assert!(matches!(
+            build_handshake_host(&typed, 25565, None, &config),
+            Err(PingError::InvalidConnectionProperty(key)) if key == "_admin"
+        ));
+    }
+
+    #[test]
+    fn test_disabled_params_send_everything_verbatim() {
+        let disabled = || {
+            builder()
+                .disable_handshake_params()
+                .enable_srv_origin()
+                .set_connection_property("_admin", "x")
+        };
+        assert_eq!(build("a@h?b c", None, disabled()), "a@h?b c");
+        assert_eq!(build("a@h?b c", SRV, disabled()), "srv.example.net");
+        assert_eq!(
+            build(
+                "h",
+                SRV,
+                disabled().set_hostname(Some("x@forced?y z".to_string()))
+            ),
+            "x@forced?y z"
+        );
+    }
+}

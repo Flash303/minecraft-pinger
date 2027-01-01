@@ -11,7 +11,7 @@ A high-performance, asynchronous Rust library for pinging Minecraft servers to r
 - **Asynchronous I/O**: Built on top of `tokio` for maximum efficiency.
 - **Feature Flags**: Modular design with `java` and `bedrock` features (both enabled by default).
 - **Java & Bedrock Support**: Supports pinging both Java and Bedrock (MCPE) edition servers.
-- **Optimized Performance**: Zero-copy packet framing, single-pass MOTD deserialization, and a single deadline timer per ping (see [Performance](#-performance)).
+- **Optimized Performance**: Parses rich MOTDs about 2 to 5 times faster than 0.1.10, with 60 % less memory allocated (see [Performance](#-performance)).
 - **Robust DNS Support**: Full support for SRV record resolution (`_minecraft._tcp`), resolved concurrently.
 - **Rich Metadata**: Parses MOTD (plain and JSON components), player samples, versions, ModInfo (Forge/Fabric), and 26.4 `contact` (`status-contact-details`).
 - **Resource Efficient**: Shared DNS resolver to minimize overhead during batch pings; optional shared UDP socket for Bedrock scans; optional skipping of heavy fields (`favicon`, player sample).
@@ -23,14 +23,14 @@ Add this to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-minecraft-pinger = "1.1.2"
+minecraft-pinger = "1.1.3"
 tokio = { version = "1.0", features = ["full"] }
 ```
 
 > **Note**: Both `java` and `bedrock` features are enabled by default. If you only need one, you can disable the default features:
 > ```toml
 > [dependencies]
-> minecraft-pinger = { version = "1.1.2", default-features = false, features = ["java"] }
+> minecraft-pinger = { version = "1.1.3", default-features = false, features = ["java"] }
 > ```
 
 ## 🚀 Quick Start
@@ -82,8 +82,9 @@ async fn main() {
 
 ### Fleet scans: skip heavy fields (Java)
 
-The `favicon` (base64, ~20–130 KB) and the player `sample` list dominate
-parsing cost. Skip what you don't display:
+The `favicon` (usually 3 to 18 KB) and the player `sample` list are the
+heaviest fields of a result. Skip what you don't display, so it is never
+allocated:
 
 ```rust
 let java_config = JavaPingConfig::from(&config)
@@ -128,9 +129,9 @@ Created using `JavaPingConfig::from(&config)` or `JavaPingConfig::builder()`.
 | Builder Method | Type | Description |
 |----------------|------|-------------|
 | `set_protocol_version` | `i32` | Protocol ID sent in the handshake. |
-| `set_hostname` | `Option<String>` | Override the hostname sent in the handshake (defaults to the IP provided). `?`/`@` params inside are parsed and merged like the `ip` argument. |
-| `skip_favicon` | `self` | Skip parsing the `favicon` field (saves a ~20–130 KB allocation per server). |
-| `skip_sample` | `self` | Skip parsing the `players.sample` list. |
+| `set_hostname` | `Option<String>` | Override the hostname sent in the handshake (defaults to the SRV target reached, or to the `ip` argument). `?`/`@` params inside are parsed and merged like the `ip` argument. |
+| `skip_favicon` | `self` | Ignore the `favicon` field, without allocating it (usually 3 to 18 KB). |
+| `skip_sample` | `self` | Ignore the `players.sample` list, without allocating it. |
 | `set_connection_id` | `impl Into<String>` | 26.4 connection id (`_id` param), matched against `allowed-connection-ids`. Prefer over hand-writing `?_id=...`. |
 | `set_connection_property` | `(impl Into<String>, impl Into<String>)` | Extra 26.4 `?key=value` property (vanilla-encoded). `_`-prefixed keys are rejected. |
 | `set_connection_properties` | `impl IntoIterator<Item = (String, String)>` | Several connection properties at once (order preserved). |
@@ -144,37 +145,43 @@ forms `id@host` and `host?key=value&flag`, e.g.
 `pinger.ping_java_server("alpha@mc.example.com", 25565, &cfg)` or
 `pinger.ping_java_server("mc.example.com?_id=alpha", 25565, &cfg)`.
 Only the bare base is resolved via DNS; params travel vanilla-encoded in
-the handshake. On SRV hits the resolved name becomes primary and
-`_o=<typed host>:<port>` is appended automatically (vanilla parity).
+the handshake. On SRV hits, the name of the SRV target actually reached is
+sent instead of the typed one. Vanilla also appends
+`_o=<typed host>:<port>`: call `enable_srv_origin` to do the same.
 
 ## ⏱️ Performance
 
-Measured 2026-10-25, release profile, same machine/network, alternating
-order (see `examples/bench_fleet.rs`):
+Measured on 2027-01-01 in release mode, on the same machine, alternating
+between the versions.
 
-**Fleet: 10 rounds × 500 public servers (488 Java + 12 Bedrock), concurrency 64, timeout 4 s**
+**Parsing a status** (real responses, favicon included): time and memory
+allocated.
 
-| | crates.io 0.1.10 | 1.0 (this) |
-|---|---|---|
-| Wall time (mean of 10 runs) | 6328 ms | **6170 ms (−2,5 %)** |
-| Success (mean of 10 runs) | 469,5/500 | **470,1/500** |
-| Servers OK in all 10 runs | 431 | **439 (+8)** |
-| Mean per-ping time (4681 paired samples) | 298,8 ms | **278,9 ms (−6,7 %)** |
-| Median / p90 / p95 / p99 | 219 / 591 / 1107 / 1519 ms | **209 / 544 / 1090 / 1377 ms** |
-| Faster on same server | — | **54 % of samples** |
+| Server | 0.1.10 | 1.1.2 | 1.1.3 |
+|---|---|---|---|
+| Hypixel (plain text MOTD) | 2.6 µs, 16 KB | 2.6 µs, 16 KB | 2.6 µs, 16 KB |
+| CubeCraft (JSON MOTD) | 39 µs, 68 KB | 11 µs, 22 KB | 12 µs, 24 KB |
+| Minehut (JSON MOTD) | 62 µs, 70 KB | 13 µs, 27 KB | 14 µs, 27 KB |
 
-Reliability detail: 16 servers succeed more often with 1.0 (including
-several that reset the connection mid-handshake — the old byte-at-a-time
-reader lost the race, the new bulk reader gets the payload first), versus
-10 in the other direction (network flakiness noise).
+**Pinging a local server** with a 60-color gradient MOTD:
 
-**Heap (`dhat`, same workload both sides, 2000 iterations):**
+| | 0.1.10 | 1.1.2 | 1.1.3 |
+|---|---|---|---|
+| Time | 422 µs | 389 µs | 393 µs |
+| Memory allocated | 90 KB | 40 KB | 43 KB |
 
-| Path | 0.1.10 | 1.0 |
-|---|---|---|
-| Full ping path (framing + Bedrock + serde + MOTD text) | 4524 B / 51 blocks per iter | **2420 B / 28 blocks (−46 %)** |
-| Serde status parse | 2491 B / 25 blocks per parse | **1245 B / 12 blocks (−50 %)** |
-| Serde parse with `skip_favicon` + `skip_sample` | n/a | **900 B / 9 blocks per parse** |
+**Pinging 500 public servers** (488 Java + 12 Bedrock, 64 at a time, 4 s
+timeout, 10 rounds):
+
+| | 0.1.10 | 1.1.2 | 1.1.3 |
+|---|---|---|---|
+| All the servers, fastest round | 6.3 s | 6.4 s | 6.3 s |
+| All the servers, mean | 7.9 s | 8.1 s | 7.4 s |
+| Servers that answer, mean | 433 | 434 | 444 |
+| One ping, median | 223 ms | 231 ms | 218 ms |
+
+The results vary more between two rounds than between two versions: on the
+internet, the network takes nearly all the time. The gain is in CPU and memory.
 
 ## 🚨 Error Handling
 

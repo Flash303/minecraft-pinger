@@ -34,14 +34,20 @@ jobs:
       - name: Run clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
 
+      - name: Run clippy (java only)
+        run: cargo clippy --all-targets --no-default-features --features java -- -D warnings
+
+      - name: Run clippy (bedrock only)
+        run: cargo clippy --all-targets --no-default-features --features bedrock -- -D warnings
+
       - name: Run tests (default features)
         run: cargo test --all-features
 
       - name: Run tests (java only)
-        run: cargo test --features java
+        run: cargo test --no-default-features --features java
 
       - name: Run tests (bedrock only)
-        run: cargo test --features bedrock
+        run: cargo test --no-default-features --features bedrock
 
   test-msrv:
     name: Test MSRV
@@ -79,7 +85,7 @@ jobs:
         run: cargo build --all-features --release
 
       - name: Build (java only)
-        run: cargo build --features java --release
+        run: cargo build --no-default-features --features java --release
 
       - name: Build (bedrock only)
-        run: cargo build --features bedrock --release
+        run: cargo build --no-default-features --features bedrock --release

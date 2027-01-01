@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use hickory_resolver::net::NetError;
 use hickory_resolver::proto::ProtoError;
+use hickory_resolver::proto::rr::rdata::SRV;
 use hickory_resolver::proto::rr::{Name, RData};
 use log::debug;
 use tokio::task::JoinSet;
@@ -11,380 +12,362 @@ use crate::MinecraftPinger;
 use crate::common::ip_filter::IpFilter;
 use crate::error::PingError;
 
-fn is_ldh(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || byte == b'.'
+// name is `None` without SRV, or when the target is a bare IP.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ServerAddr {
+    pub addr: SocketAddr,
+    pub srv_name: Option<String>,
 }
 
-fn parse_host(host: &str) -> Result<Name, PingError> {
-    if host.contains(['\\', '*']) {
-        return Err(PingError::DnsParse(NetError::Proto(ProtoError::from(
-            format!("hostname contains an illegal character: {host}"),
-        ))));
+impl ServerAddr {
+    fn without_srv(ip: IpAddr, port: u16) -> Self {
+        Self {
+            addr: SocketAddr::new(ip, port),
+            srv_name: None,
+        }
     }
-
-    if host.is_ascii() && host.bytes().all(is_ldh) {
-        return Name::from_ascii(host).map_err(|e| PingError::DnsParse(e.into()));
-    }
-
-    Name::from_utf8(host).map_err(|e| PingError::DnsParse(e.into()))
 }
 
-pub(crate) async fn resolve_filtered_addrs(
+pub(crate) async fn resolve_servers(
     pinger: &MinecraftPinger,
     host: &str,
     default_port: u16,
-    protocol: &str,
+    transport: &str,
     ip_filter: Option<&Arc<IpFilter>>,
-) -> Result<(Option<String>, Vec<SocketAddr>), PingError> {
-    let (override_hostname, addrs) =
-        resolve_all_addrs(pinger, host, default_port, protocol).await?;
+) -> Result<Vec<ServerAddr>, PingError> {
+    let servers = find_servers(pinger, host, default_port, transport).await?;
+    match ip_filter {
+        Some(is_allowed) => keep_allowed(servers, is_allowed),
+        None => Ok(servers),
+    }
+}
 
-    let Some(filter) = ip_filter.map(Arc::as_ref) else {
-        return Ok((override_hostname, addrs));
-    };
-
-    let (allowed, rejected): (Vec<SocketAddr>, Vec<SocketAddr>) =
-        addrs.into_iter().partition(|addr| filter(addr.ip()));
+fn keep_allowed(
+    servers: Vec<ServerAddr>,
+    is_allowed: &Arc<IpFilter>,
+) -> Result<Vec<ServerAddr>, PingError> {
+    let (allowed, rejected): (Vec<_>, Vec<_>) = servers
+        .into_iter()
+        .partition(|server| is_allowed(server.addr.ip()));
 
     if !rejected.is_empty() {
         debug!("IP filter rejected addresses: {:?}", rejected);
     }
-
     if allowed.is_empty() {
-        return Err(PingError::BlockedEndpoint(
-            rejected.iter().map(|addr| addr.ip()).collect(),
-        ));
+        let rejected_ips = rejected.iter().map(|server| server.addr.ip()).collect();
+        return Err(PingError::BlockedEndpoint(rejected_ips));
     }
-
-    Ok((override_hostname, allowed))
+    Ok(allowed)
 }
 
-async fn resolve_all_addrs(
+async fn find_servers(
     pinger: &MinecraftPinger,
     host: &str,
     default_port: u16,
-    protocol: &str,
-) -> Result<(Option<String>, Vec<SocketAddr>), PingError> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok((None, vec![SocketAddr::new(ip, default_port)]));
+    transport: &str,
+) -> Result<Vec<ServerAddr>, PingError> {
+    if let Ok(ip) = host.parse() {
+        return Ok(vec![ServerAddr::without_srv(ip, default_port)]);
     }
 
-    // SRV resolve
-    let srv_record = format!("_minecraft._{}.{}", protocol, host);
-    if let Ok(srv_name) = parse_host(&srv_record)
-        && let Ok(lookup) = pinger.dns_resolver.srv_lookup(srv_name).await
-    {
-        // Every SRV target resolves concurrently: awaiting them one by one
-        // would stack a full DNS round-trip per record.
-        let resolver = Arc::clone(&pinger.dns_resolver);
-        let targets: Vec<(usize, Name, u16)> = lookup
-            .answers()
-            .iter()
-            .enumerate()
-            .filter_map(|(index, record)| match &record.data {
-                RData::SRV(srv) => Some((index, srv.target.clone(), srv.port)),
-                _ => None,
-            })
-            .collect();
-        let lookup_ip = Arc::new(move |target: Name, port: u16| {
-            let resolver = Arc::clone(&resolver);
-            async move {
-                resolver
-                    .lookup_ip(target)
-                    .await
-                    .map(|ip_lookup| {
-                        ip_lookup
-                            .iter()
-                            .map(|ip| SocketAddr::new(ip, port))
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            }
-        });
-
-        let resolved = lookup_all(targets, lookup_ip).await;
-        let (override_hostname, all_addrs) = collect_srv_addrs(resolved);
-        if !all_addrs.is_empty() {
-            return Ok((override_hostname, all_addrs));
-        }
+    let srv_servers = resolve_srv(pinger, host, transport).await;
+    if !srv_servers.is_empty() {
+        return Ok(srv_servers);
     }
 
-    // Fallback - Resolve from A or AAAA ... Not SRV
-    let host_name = parse_host(host)?;
-    let ip_lookup = pinger
+    resolve_ips(pinger, host, default_port).await
+}
+
+async fn resolve_ips(
+    pinger: &MinecraftPinger,
+    host: &str,
+    port: u16,
+) -> Result<Vec<ServerAddr>, PingError> {
+    let ips = pinger
         .dns_resolver
-        .lookup_ip(host_name)
+        .lookup_ip(parse_dns_name(host)?)
         .await
         .map_err(PingError::DnsParse)?;
 
-    let all_addrs: Vec<SocketAddr> = ip_lookup
+    let servers: Vec<ServerAddr> = ips
         .iter()
-        .map(|ip| SocketAddr::new(ip, default_port))
+        .map(|ip| ServerAddr::without_srv(ip, port))
         .collect();
-    if all_addrs.is_empty() {
+    if servers.is_empty() {
         return Err(PingError::DnsIpNotFound);
     }
-    Ok((None, all_addrs))
+    Ok(servers)
 }
 
-async fn lookup_all<F, Fut>(
-    targets: Vec<(usize, Name, u16)>,
-    lookup: Arc<F>,
-) -> Vec<(usize, Name, Vec<SocketAddr>)>
-where
-    F: Fn(Name, u16) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Vec<SocketAddr>> + Send + 'static,
-{
-    let mut lookups = JoinSet::new();
-    for (index, target, port) in targets {
-        let lookup = Arc::clone(&lookup);
-        lookups.spawn(async move {
-            let addrs = lookup(target.clone(), port).await;
-            (index, target, addrs)
-        });
-    }
+/// Empty when the host has no usable SRV record.
+async fn resolve_srv(pinger: &MinecraftPinger, host: &str, transport: &str) -> Vec<ServerAddr> {
+    let Ok(srv_host) = parse_dns_name(&format!("_minecraft._{transport}.{host}")) else {
+        return Vec::new();
+    };
+    let Ok(srv_lookup) = pinger.dns_resolver.srv_lookup(srv_host).await else {
+        return Vec::new();
+    };
 
-    let mut resolved = Vec::new();
-    while let Some(outcome) = lookups.join_next().await {
-        if let Ok(entry) = outcome {
-            resolved.push(entry);
+    let mut target_lookups = JoinSet::new();
+    for (index, record) in srv_lookup.answers().iter().enumerate() {
+        if let RData::SRV(srv) = &record.data {
+            let pinger = pinger.clone();
+            let srv = srv.clone();
+            target_lookups.spawn(async move { (index, resolve_srv_target(&pinger, srv).await) });
         }
     }
-    resolved
+
+    let mut servers_by_index = target_lookups.join_all().await;
+    servers_by_index.sort_by_key(|(index, _)| *index);
+    servers_by_index
+        .into_iter()
+        .flat_map(|(_, servers)| servers)
+        .collect()
 }
 
-fn collect_srv_addrs(
-    mut resolved: Vec<(usize, Name, Vec<SocketAddr>)>,
-) -> (Option<String>, Vec<SocketAddr>) {
-    // Tasks finish in any order: restore the SRV answer order first.
-    resolved.sort_by_key(|entry| entry.0);
+async fn resolve_srv_target(pinger: &MinecraftPinger, srv: SRV) -> Vec<ServerAddr> {
+    let srv_name = srv_name(&srv.target);
+    let Ok(ips) = pinger.dns_resolver.lookup_ip(srv.target).await else {
+        return Vec::new();
+    };
+    ips.iter()
+        .map(|ip| ServerAddr {
+            addr: SocketAddr::new(ip, srv.port),
+            srv_name: srv_name.clone(),
+        })
+        .collect()
+}
 
-    let mut override_hostname = None;
-    let mut all_addrs = Vec::new();
-    for (_, target, addrs) in resolved {
-        let srv_target = target.to_string().trim_end_matches('.').to_owned();
-        // if the srv target is not an ip, we use the subdomain as hostname
-        if srv_target.parse::<IpAddr>().is_err() {
-            override_hostname = Some(srv_target);
-        }
-        all_addrs.extend(addrs);
+fn srv_name(target: &Name) -> Option<String> {
+    let name = target.to_string().trim_end_matches('.').to_owned();
+    let is_ip = name.parse::<IpAddr>().is_ok();
+    (!is_ip).then_some(name)
+}
+
+fn parse_dns_name(host: &str) -> Result<Name, PingError> {
+    if host.contains(['\\', '*']) {
+        let message = format!("hostname contains an illegal character: {host}");
+        return Err(PingError::DnsParse(NetError::Proto(ProtoError::from(
+            message,
+        ))));
     }
-    (override_hostname, all_addrs)
+
+    // `from_utf8` handles accents but rejects `_`.
+    let name = if host.bytes().all(is_ascii_hostname_byte) {
+        Name::from_ascii(host)
+    } else {
+        Name::from_utf8(host)
+    };
+    name.map_err(|e| PingError::DnsParse(e.into()))
+}
+
+fn is_ascii_hostname_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::common::ip_filter::is_public_ip;
-    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-    use std::sync::Arc;
+    use hickory_resolver::Resolver;
+    use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ResolverConfig};
+    use hickory_resolver::net::runtime::TokioRuntimeProvider;
+    use hickory_resolver::proto::op::Message;
+    use hickory_resolver::proto::rr::{Record, RecordType};
+    use std::net::Ipv4Addr;
+    use std::time::Duration;
+    use tokio::net::UdpSocket;
+    use tokio::time::{sleep, timeout};
 
     #[test]
-    fn test_parse_host_accepts_underscore_in_label() {
-        let name = parse_host("my_server.example.lan").unwrap();
+    fn test_parse_dns_name_accepts_underscore_in_label() {
+        let name = parse_dns_name("my_server.example.lan").unwrap();
         assert_eq!(name.to_string(), "my_server.example.lan");
     }
 
     #[test]
-    fn test_parse_host_accepts_srv_prefix() {
-        let name = parse_host("_minecraft._tcp.example.com").unwrap();
+    fn test_parse_dns_name_accepts_srv_prefix() {
+        let name = parse_dns_name("_minecraft._tcp.example.com").unwrap();
         assert_eq!(name.to_string(), "_minecraft._tcp.example.com");
     }
 
     #[test]
-    fn test_parse_host_accepts_idn() {
-        let name = parse_host("münchen.example.com").unwrap();
+    fn test_parse_dns_name_accepts_idn() {
+        let name = parse_dns_name("münchen.example.com").unwrap();
         assert_eq!(name.to_ascii(), "xn--mnchen-3ya.example.com");
     }
 
     #[test]
-    fn test_parse_host_accepts_trailing_dot() {
-        let name = parse_host("example.com.").unwrap();
+    fn test_parse_dns_name_accepts_trailing_dot() {
+        let name = parse_dns_name("example.com.").unwrap();
         assert!(name.is_fqdn());
     }
 
     #[test]
-    fn test_parse_host_rejects_backslash_escape() {
-        assert!(parse_host("attacker.com\\.trusted.com").is_err());
-        assert!(parse_host("a\\_b.com").is_err());
+    fn test_parse_dns_name_rejects_backslash_escape() {
+        assert!(parse_dns_name("attacker.com\\.trusted.com").is_err());
+        assert!(parse_dns_name("a\\_b.com").is_err());
     }
 
     #[test]
-    fn test_parse_host_rejects_wildcard() {
-        assert!(parse_host("*.example.com").is_err());
-        assert!(parse_host("*ac.example.com").is_err());
+    fn test_parse_dns_name_rejects_wildcard() {
+        assert!(parse_dns_name("*.example.com").is_err());
+        assert!(parse_dns_name("*ac.example.com").is_err());
     }
 
     #[test]
-    fn test_parse_host_rejects_control_and_separators() {
-        assert!(parse_host("a b.com").is_err());
-        assert!(parse_host("a;b.com").is_err());
-        assert!(parse_host("a\nb.com").is_err());
-        assert!(parse_host("a\tb.com").is_err());
-        assert!(parse_host("a\0b.com").is_err());
-        assert!(parse_host("user@host.com").is_err());
-        assert!(parse_host("a\\/b.com").is_err());
+    fn test_parse_dns_name_rejects_control_and_separators() {
+        assert!(parse_dns_name("a b.com").is_err());
+        assert!(parse_dns_name("a;b.com").is_err());
+        assert!(parse_dns_name("a\nb.com").is_err());
+        assert!(parse_dns_name("a\tb.com").is_err());
+        assert!(parse_dns_name("a\0b.com").is_err());
+        assert!(parse_dns_name("user@host.com").is_err());
+        assert!(parse_dns_name("a\\/b.com").is_err());
     }
 
     #[test]
-    fn test_parse_host_rejects_oversized_label() {
+    fn test_parse_dns_name_rejects_oversized_label() {
         let long = format!("{}.com", "a".repeat(64));
-        assert!(parse_host(&long).is_err());
+        assert!(parse_dns_name(&long).is_err());
     }
 
     #[test]
-    fn test_parse_host_rejects_empty_label() {
-        assert!(parse_host(".example.com").is_err());
-        assert!(parse_host("a..b.com").is_err());
+    fn test_parse_dns_name_rejects_empty_label() {
+        assert!(parse_dns_name(".example.com").is_err());
+        assert!(parse_dns_name("a..b.com").is_err());
     }
 
     #[test]
-    fn test_parse_host_error_is_dns_parse() {
-        assert!(matches!(parse_host("a b.com"), Err(PingError::DnsParse(_))));
+    fn test_parse_dns_name_error_is_dns_parse() {
+        assert!(matches!(
+            parse_dns_name("a b.com"),
+            Err(PingError::DnsParse(_))
+        ));
     }
 
     #[test]
-    fn test_ip_filter_partition() {
-        let addrs = vec![
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 25565),
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 25565),
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)), 25565),
+    fn test_srv_name() {
+        let name = |target: &str| srv_name(&parse_dns_name(target).unwrap());
+        assert_eq!(name("mc1.play.test."), Some("mc1.play.test".to_string()));
+        assert_eq!(name("8.8.8.8."), None);
+    }
+
+    /// `play.test` has three SRV targets: mc1, mc2 (private IP) and mc3.
+    /// Their IPs are only given once all three are requested, last one first.
+    async fn fake_dns(socket: UdpSocket) {
+        const TARGETS: [(&str, u16, [u8; 4]); 3] = [
+            ("mc1.play.test.", 25565, [8, 8, 8, 8]),
+            ("mc2.play.test.", 25566, [10, 0, 0, 2]),
+            ("mc3.play.test.", 25567, [9, 9, 9, 9]),
         ];
 
-        let filter = Arc::new(is_public_ip);
-        let (allowed, rejected): (Vec<_>, Vec<_>) =
-            addrs.into_iter().partition(|addr| filter(addr.ip()));
+        let mut ip_replies = Vec::new();
+        let mut buf = [0u8; 1024];
+        loop {
+            let (len, client) = socket.recv_from(&mut buf).await.unwrap();
+            let mut reply = Message::from_vec(&buf[..len]).unwrap().into_response();
+            let name = reply.queries[0].name().clone();
+            let answer = |data| Record::from_rdata(name.clone(), 60, data);
 
-        assert_eq!(allowed.len(), 1);
-        assert_eq!(allowed[0].ip(), IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)));
-        assert_eq!(rejected.len(), 2);
+            match reply.queries[0].query_type() {
+                RecordType::SRV => {
+                    reply.add_answers(TARGETS.map(|(target, port, _)| {
+                        answer(RData::SRV(SRV::new(
+                            0,
+                            0,
+                            port,
+                            parse_dns_name(target).unwrap(),
+                        )))
+                    }));
+                }
+                RecordType::A => {
+                    let (_, _, ip) = TARGETS
+                        .into_iter()
+                        .find(|(target, _, _)| *target == name.to_lowercase().to_string())
+                        .unwrap();
+                    reply.add_answer(answer(RData::A(Ipv4Addr::from(ip).into())));
+                    ip_replies.push((reply, client));
+                    if ip_replies.len() == TARGETS.len() {
+                        for (reply, client) in ip_replies.drain(..).rev() {
+                            let bytes = reply.to_vec().unwrap();
+                            socket.send_to(&bytes, client).await.unwrap();
+                            sleep(Duration::from_millis(20)).await;
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            let bytes = reply.to_vec().unwrap();
+            socket.send_to(&bytes, client).await.unwrap();
+        }
     }
 
-    #[test]
-    fn test_ip_filter_all_rejected() {
-        let addrs = vec![
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 25565),
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)), 25565),
-        ];
+    async fn resolve_with_fake_dns(filter: Option<&Arc<IpFilter>>) -> Vec<ServerAddr> {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut connection = ConnectionConfig::udp();
+        connection.port = socket.local_addr().unwrap().port();
+        tokio::spawn(fake_dns(socket));
 
-        let filter = Arc::new(is_public_ip);
-        let (allowed, rejected): (Vec<_>, Vec<_>) =
-            addrs.into_iter().partition(|addr| filter(addr.ip()));
+        let name_server = NameServerConfig::new(Ipv4Addr::LOCALHOST.into(), true, vec![connection]);
+        let resolver = Resolver::builder_with_config(
+            ResolverConfig::from_name_servers(vec![name_server]),
+            TokioRuntimeProvider::default(),
+        )
+        .build()
+        .unwrap();
+        let pinger = MinecraftPinger {
+            dns_resolver: Arc::new(resolver),
+        };
 
-        assert!(allowed.is_empty());
-        assert_eq!(rejected.len(), 2);
+        let resolve = resolve_servers(&pinger, "play.test", 25565, "tcp", filter);
+        timeout(Duration::from_secs(3), resolve)
+            .await
+            .expect("SRV targets should resolve concurrently")
+            .unwrap()
     }
 
-    #[test]
-    fn test_ip_filter_none_returns_all() {
-        let addrs = vec![
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 25565),
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 25565),
-        ];
-
-        let filter: Option<&Arc<IpFilter>> = None;
-        // When filter is None, all addresses should be allowed
-        let (allowed, rejected): (Vec<_>, Vec<_>) = addrs
-            .into_iter()
-            .partition(|addr| filter.is_none_or(|f| f(addr.ip())));
-
-        assert_eq!(allowed.len(), 2);
-        assert!(rejected.is_empty());
+    fn server(addr: &str, srv_name: &str) -> ServerAddr {
+        ServerAddr {
+            addr: addr.parse().unwrap(),
+            srv_name: Some(srv_name.to_string()),
+        }
     }
 
-    #[test]
-    fn test_collect_srv_addrs_restores_answer_order() {
-        let resolved = vec![
-            (
-                1,
-                parse_host("mc2.example.com").unwrap(),
-                vec![SocketAddr::new(
-                    IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)),
-                    25566,
-                )],
-            ),
-            (
-                0,
-                parse_host("mc1.example.com").unwrap(),
-                vec![SocketAddr::new(
-                    IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
-                    25565,
-                )],
-            ),
-        ];
-
-        let (hostname, addrs) = collect_srv_addrs(resolved);
-
-        assert_eq!(hostname, Some("mc2.example.com".to_string()));
+    #[tokio::test]
+    async fn test_srv_targets_keep_their_name_and_order() {
         assert_eq!(
-            addrs,
+            resolve_with_fake_dns(None).await,
             vec![
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 25565),
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)), 25566),
+                server("8.8.8.8:25565", "mc1.play.test"),
+                server("10.0.0.2:25566", "mc2.play.test"),
+                server("9.9.9.9:25567", "mc3.play.test"),
             ]
         );
     }
 
-    #[test]
-    fn test_collect_srv_addrs_empty() {
-        let (hostname, addrs) = collect_srv_addrs(Vec::new());
-        assert!(hostname.is_none());
-        assert!(addrs.is_empty());
-    }
-
     #[tokio::test]
-    async fn test_srv_lookups_run_concurrently() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::time::Duration;
-
-        let active = Arc::new(AtomicUsize::new(0));
-        let peak = Arc::new(AtomicUsize::new(0));
-        let lookup = {
-            let active = Arc::clone(&active);
-            let peak = Arc::clone(&peak);
-            Arc::new(move |target: Name, port: u16| {
-                let active = Arc::clone(&active);
-                let peak = Arc::clone(&peak);
-                async move {
-                    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
-                    peak.fetch_max(current, Ordering::SeqCst);
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    active.fetch_sub(1, Ordering::SeqCst);
-                    let _ = target;
-                    vec![SocketAddr::new(
-                        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-                        port,
-                    )]
-                }
-            })
-        };
-
-        let targets = vec![
-            (0, parse_host("mc1.example.com").unwrap(), 25565),
-            (1, parse_host("mc2.example.com").unwrap(), 25566),
-            (2, parse_host("mc3.example.com").unwrap(), 25567),
-        ];
-        let resolved = lookup_all(targets, lookup).await;
-        assert_eq!(peak.load(Ordering::SeqCst), 3);
-
-        let (hostname, addrs) = collect_srv_addrs(resolved);
-        assert_eq!(hostname, Some("mc3.example.com".to_string()));
+    async fn test_ip_filter_drops_only_rejected_servers() {
+        let filter: Arc<IpFilter> = Arc::new(is_public_ip);
         assert_eq!(
-            addrs.iter().map(|addr| addr.port()).collect::<Vec<_>>(),
-            vec![25565, 25566, 25567]
+            resolve_with_fake_dns(Some(&filter)).await,
+            vec![
+                server("8.8.8.8:25565", "mc1.play.test"),
+                server("9.9.9.9:25567", "mc3.play.test"),
+            ]
         );
     }
 
     #[tokio::test]
     async fn test_resolve_ip_literal_skips_dns() {
         let pinger = MinecraftPinger::new().unwrap();
-        let (hostname, addrs) = resolve_all_addrs(&pinger, "127.0.0.1", 25565, "tcp")
+        let servers = find_servers(&pinger, "127.0.0.1", 25565, "tcp")
             .await
             .unwrap();
-        assert!(hostname.is_none());
         assert_eq!(
-            addrs,
-            vec![SocketAddr::new(
+            servers,
+            vec![ServerAddr::without_srv(
                 IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
                 25565
             )]
@@ -392,11 +375,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_resolve_filtered_addrs_blocks_private_ip() {
+    async fn test_resolve_servers_blocks_private_ip() {
         let pinger = MinecraftPinger::new().unwrap();
         let filter: Arc<IpFilter> = Arc::new(is_public_ip);
-        let result =
-            resolve_filtered_addrs(&pinger, "127.0.0.1", 25565, "tcp", Some(&filter)).await;
+        let result = resolve_servers(&pinger, "127.0.0.1", 25565, "tcp", Some(&filter)).await;
         assert!(matches!(result, Err(PingError::BlockedEndpoint(_))));
     }
 }
