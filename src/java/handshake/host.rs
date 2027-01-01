@@ -4,45 +4,40 @@ use super::ID_KEY;
 use super::encoding::{decode, encode};
 use crate::error::PingError;
 
-/// A host and its ordered params, as in `mc.example.com?_id=alpha&region=eu`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HandshakeHost {
-    pub base: String,
+    pub hostname: String,
     pub params: Vec<(String, String)>,
 }
 
 impl HandshakeHost {
-    /// Takes the whole text as the host, without looking for params.
     pub fn verbatim(raw: &str) -> Self {
         Self {
-            base: raw.to_owned(),
+            hostname: raw.to_owned(),
             params: Vec::new(),
         }
     }
 
-    /// Parses `id@host?key=value&flag` like the vanilla client: the query
-    /// starts at the last `?`, and an `@` inside the query is plain data.
-    ///
-    /// Without `?` nor `@` the host is not validated: DNS decides, as it did
-    /// before 26.4.
+    /// Same rules as the vanilla client: the params start at the last `?`, and
+    /// the `id@` is not decoded. A host without params is not validated.
     pub fn parse(raw: &str) -> Result<Self, PingError> {
         if !raw.contains(['?', '@']) {
             return Ok(Self::verbatim(raw));
         }
 
         let (address, query) = raw.rsplit_once('?').unwrap_or((raw, ""));
-        let (id, base) = match address.split_once('@') {
-            Some((id, base)) => (Some(id), base),
+        let (id, hostname) = match address.split_once('@') {
+            Some((id, hostname)) => (Some(id), hostname),
             None => (None, address),
         };
 
         if id.is_some_and(|id| id.is_empty() || has_illegal_char(id, &['&', '='])) {
             return Err(PingError::InvalidHostInput("malformed id@host prefix"));
         }
-        if base.is_empty() {
+        if hostname.is_empty() {
             return Err(PingError::InvalidHostInput("empty hostname"));
         }
-        if has_illegal_char(base, &['@', '\\', '*']) {
+        if has_illegal_char(hostname, &['@', '\\', '*']) {
             return Err(PingError::InvalidHostInput(
                 "hostname contains an illegal character",
             ));
@@ -50,22 +45,20 @@ impl HandshakeHost {
 
         let mut params = Vec::new();
         if let Some(id) = id {
-            // Not decoded: vanilla takes this one as is.
             params.push((ID_KEY.to_owned(), id.to_owned()));
         }
         params.extend(parse_query(query)?);
 
         Ok(Self {
-            base: base.to_owned(),
+            hostname: hostname.to_owned(),
             params,
         })
     }
 }
 
-/// Writes the host as sent to the server, params encoded.
 impl fmt::Display for HandshakeHost {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.base)?;
+        f.write_str(&self.hostname)?;
         for (i, (key, value)) in self.params.iter().enumerate() {
             let separator = if i == 0 { '?' } else { '&' };
             write!(f, "{separator}{}", encode(key))?;
@@ -115,14 +108,13 @@ mod tests {
             parse("mc.example.com"),
             HandshakeHost::verbatim("mc.example.com")
         );
-        // Not validated here, DNS will reject it.
-        assert_eq!(parse("a b.com").base, "a b.com");
+        assert_eq!(parse("a b.com").hostname, "a b.com");
     }
 
     #[test]
     fn test_parse_query() {
         let host = parse("mc.example.com?_id=alpha&region=eu&flag");
-        assert_eq!(host.base, "mc.example.com");
+        assert_eq!(host.hostname, "mc.example.com");
         assert_eq!(
             host.params,
             params(&[("_id", "alpha"), ("region", "eu"), ("flag", "")])
@@ -145,7 +137,7 @@ mod tests {
     #[test]
     fn test_parse_id_prefix() {
         let host = parse("alpha@mc.example.com?region=eu");
-        assert_eq!(host.base, "mc.example.com");
+        assert_eq!(host.hostname, "mc.example.com");
         assert_eq!(host.params, params(&[("_id", "alpha"), ("region", "eu")]));
     }
 

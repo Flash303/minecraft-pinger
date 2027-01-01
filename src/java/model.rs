@@ -3,9 +3,9 @@ use super::deserialize::{null_to_default, valid_or_none};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 
-/// Parsed Java status response plus measured `latency` (ms).
+/// Status of a Java server.
 ///
-/// Servers may omit any field: missing ones take their default value.
+/// A field that the server does not send has its default value.
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct JavaPing {
@@ -18,6 +18,7 @@ pub struct JavaPing {
     pub mod_info: Option<ModInfo>,
     pub contact: Option<String>,
 
+    /// In milliseconds.
     pub latency: u32,
     #[serde(skip)]
     pub connected_addr: Option<SocketAddr>,
@@ -198,8 +199,6 @@ mod tests {
 
     #[test]
     fn test_java_ping_without_players_field() {
-        // Regression test: some servers (e.g. Eldium) omit `players` entirely.
-        // Used to fail with `missing field 'players'`.
         let json = json!({
             "version": {"name": "1.20.1", "protocol": 775},
             "description": "A Minecraft Server"
@@ -224,7 +223,6 @@ mod tests {
 
     #[test]
     fn test_java_ping_with_players_missing_sample() {
-        // `sample` is optional inside `players`.
         let json = json!({
             "version": {"name": "1.20.1", "protocol": 775},
             "players": {"online": 5, "max": 20},
@@ -239,8 +237,7 @@ mod tests {
     }
 
     #[test]
-    fn test_java_ping_without_players_from_str() {
-        // Same as the Eldium failure, but through `from_str` like the pinger does.
+    fn test_eldium_payload_without_players() {
         let raw = r#"{"version":{"name":"Eldium","protocol":766},"description":"play.eldium.fr"}"#;
         let ping: JavaPing = serde_json::from_str(raw).unwrap();
         assert!(ping.players.is_none());
@@ -249,9 +246,6 @@ mod tests {
 
     #[test]
     fn test_maintenance_payload_empty_version_null_modlist() {
-        // Real payload from mc.guill.games (maintenance mode):
-        // `{"description":{...},"version":{},"modinfo":{"type":"","modList":null}}`
-        // Used to fail with `missing field 'name'` at column 97.
         let raw = r#"{"description":{"extra":[{"color":"red","text":"Serveur en maintenance"}],"text":""},"version":{},"modinfo":{"type":"","modList":null}}"#;
         let ping: JavaPing = serde_json::from_str(raw).unwrap();
         assert_eq!(ping.version.name, "");
@@ -277,7 +271,6 @@ mod tests {
 
     #[test]
     fn test_java_ping_with_contact_26_4() {
-        // Realistic 26.4 payload: `contact` comes from `status-contact-details`.
         let raw = r#"{"version":{"name":"26.4","protocol":778},"players":{"online":3,"max":20},"description":"A Minecraft Server","contact":"admin@example.com"}"#;
         let ping: JavaPing = serde_json::from_str(raw).unwrap();
         assert_eq!(ping.contact.as_deref(), Some("admin@example.com"));

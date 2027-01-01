@@ -1,9 +1,3 @@
-//! How the status JSON becomes the types of [`model`](super::model) and
-//! [`component`](super::component): everything `derive` alone cannot express.
-//!
-//! Real servers send all sorts of payloads, so these helpers accept the known
-//! odd shapes instead of failing the whole ping.
-
 use super::component::{Description, PlayerField, TextComponent};
 use serde::de::value::{MapAccessDeserializer, SeqAccessDeserializer};
 use serde::de::{Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -19,9 +13,8 @@ impl<'de> Deserialize<'de> for Description {
     }
 }
 
-// Hand-written on purpose: components are nested, and `#[serde(untagged)]`
-// would copy the remaining tree again at every level. A hostile 1 MB MOTD then
-// takes over 500 ms to parse instead of about 15 ms.
+// Not `#[serde(untagged)]`: it copies the nested components again at each level,
+// so a hostile 1 MB MOTD takes over 500 ms instead of about 15 ms.
 impl<'de> Deserialize<'de> for TextComponent {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_any(TextComponentVisitor)
@@ -52,7 +45,6 @@ impl<'de> Visitor<'de> for TextComponentVisitor {
     }
 }
 
-/// JSON shape of [`TextComponent::Object`].
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct ComponentObject {
@@ -80,27 +72,26 @@ struct ComponentObject {
 }
 
 impl From<ComponentObject> for TextComponent {
-    fn from(raw: ComponentObject) -> Self {
+    fn from(object: ComponentObject) -> Self {
         TextComponent::Object {
-            text: raw.text,
-            hat: raw.hat,
-            player: raw.player,
-            shadow_color: raw.shadow_color,
-            atlas: raw.atlas,
-            sprite: raw.sprite,
-            bold: raw.bold,
-            strikethrough: raw.strikethrough,
-            obfuscated: raw.obfuscated,
-            italic: raw.italic,
-            underlined: raw.underlined,
-            font: raw.font,
-            color: raw.color,
-            extra: raw.extra,
+            text: object.text,
+            hat: object.hat,
+            player: object.player,
+            shadow_color: object.shadow_color,
+            atlas: object.atlas,
+            sprite: object.sprite,
+            bold: object.bold,
+            strikethrough: object.strikethrough,
+            obfuscated: object.obfuscated,
+            italic: object.italic,
+            underlined: object.underlined,
+            font: object.font,
+            color: object.color,
+            extra: object.extra,
         }
     }
 }
 
-/// Chat flags: some servers send `"true"`/`"false"` or 0/1 instead of booleans.
 fn lenient_bool<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<bool>, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
@@ -129,8 +120,6 @@ fn lenient_bool<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<boo
         .ok_or_else(|| D::Error::custom("expected a boolean, \"true\"/\"false\" or 0/1"))
 }
 
-/// Optional extras (favicon, player sample): a value of the wrong type becomes
-/// `None` instead of failing the whole ping. The content itself is not checked.
 pub(super) fn valid_or_none<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
@@ -149,7 +138,6 @@ where
     })
 }
 
-/// Reads an explicit `null` as the default value.
 pub(super) fn null_to_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
@@ -286,9 +274,6 @@ mod tests {
 
     #[test]
     fn test_description_bool_flags_accept_string_forms() {
-        // Regression test: some servers send `"bold": "false"` (string)
-        // instead of a boolean, which used to fail with
-        // `invalid type: string "false", expected a boolean`.
         for flag in [
             "hat",
             "bold",
@@ -342,8 +327,6 @@ mod tests {
 
     #[test]
     fn test_java_ping_with_string_bool_in_description() {
-        // End-to-end shape: full status payload with a string flag inside
-        // the MOTD component must not fail the whole ping.
         let raw = r#"{"version":{"name":"1.20.1","protocol":775},"players":{"online":0,"max":20},"description":{"text":"Hi","bold":"false"}}"#;
         let ping: JavaPing = serde_json::from_str(raw).unwrap();
         assert_eq!(ping.description.to_plain_text(), "Hi");

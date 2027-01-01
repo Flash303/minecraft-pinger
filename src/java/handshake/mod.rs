@@ -1,8 +1,5 @@
-//! Host sent in the handshake.
-//!
-//! Since 26.4 the host can carry params: `host?key=value&flag`, with
-//! `id@host` as a shorthand for `host?_id=id`. They come from the address,
-//! from `set_hostname` and from the config, and are merged here.
+//! Since 26.4, the host of the handshake can carry params:
+//! `host?key=value&flag`. `id@host` is a shorthand for `host?_id=id`.
 
 mod encoding;
 mod host;
@@ -11,13 +8,10 @@ use crate::error::PingError;
 use crate::java::config::JavaPingConfig;
 pub(crate) use host::HandshakeHost;
 
-/// Connection id, matched by the server against `allowed-connection-ids`.
 pub(super) const ID_KEY: &str = "_id";
-/// `<typed host>:<typed port>`, tells the server which address led to the SRV.
+/// Address typed by the player, before the SRV lookup.
 const ORIGIN_KEY: &str = "_o";
 
-/// Reads an address given by the user, params included unless the config
-/// disables them.
 pub(crate) fn read_host(raw: &str, config: &JavaPingConfig) -> Result<HandshakeHost, PingError> {
     if config.handshake_params_enabled() {
         HandshakeHost::parse(raw)
@@ -26,8 +20,6 @@ pub(crate) fn read_host(raw: &str, config: &JavaPingConfig) -> Result<HandshakeH
     }
 }
 
-/// Builds the host to send: `set_hostname` first, then the SRV name, then
-/// the typed host.
 pub(crate) fn build_handshake_host(
     typed: &HandshakeHost,
     typed_port: u16,
@@ -40,12 +32,12 @@ pub(crate) fn build_handshake_host(
         .map(|hostname| read_host(hostname, config))
         .transpose()?;
 
-    let base = match (&forced, srv_name) {
-        (Some(forced), _) => &forced.base,
+    let hostname = match (&forced, srv_name) {
+        (Some(forced), _) => &forced.hostname,
         (None, Some(srv_name)) => srv_name,
-        (None, None) => &typed.base,
+        (None, None) => &typed.hostname,
     };
-    let mut host = HandshakeHost::verbatim(base);
+    let mut host = HandshakeHost::verbatim(hostname);
 
     if config.handshake_params_enabled() {
         check_reserved_keys(config.connection_params())?;
@@ -55,7 +47,7 @@ pub(crate) fn build_handshake_host(
 
         let has_origin = host.params.iter().any(|(key, _)| key == ORIGIN_KEY);
         if config.send_srv_origin() && srv_name.is_some() && !has_origin {
-            let origin = format!("{}:{typed_port}", typed.base);
+            let origin = format!("{}:{typed_port}", typed.hostname);
             host.params.push((ORIGIN_KEY.to_owned(), origin));
         }
     }
@@ -63,10 +55,9 @@ pub(crate) fn build_handshake_host(
     Ok(host.to_string())
 }
 
-/// Joins the params in order. Only the last `_id` is kept, so the sources
-/// go from the lowest to the highest priority.
-fn merge_params(sources: [&[(String, String)]; 3]) -> Vec<(String, String)> {
-    let params = sources.concat();
+/// Only the last `_id` is kept: the one with the highest priority.
+fn merge_params(sources_by_priority: [&[(String, String)]; 3]) -> Vec<(String, String)> {
+    let params = sources_by_priority.concat();
     let last_id = params.iter().rposition(|(key, _)| key == ID_KEY);
 
     params
@@ -77,7 +68,6 @@ fn merge_params(sources: [&[(String, String)]; 3]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The config builder cannot fail, so its `_` keys are checked at ping time.
 fn check_reserved_keys(params: &[(String, String)]) -> Result<(), PingError> {
     match params
         .iter()
@@ -106,7 +96,7 @@ mod tests {
     }
 
     #[test]
-    fn test_base_priority() {
+    fn test_hostname_priority() {
         let forced = || builder().set_hostname(Some("forced.local".to_string()));
 
         assert_eq!(build("mc.example.com", None, builder()), "mc.example.com");

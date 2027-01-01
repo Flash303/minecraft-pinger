@@ -1,185 +1,137 @@
 use crate::common::protocol::{
-    CONTINUATION_BIT, DATA_MASK, read_var_int, var_int_len, write_string, write_var_int,
+    CONTINUATION_BIT, MAX_VAR_INT_LEN, read_var_int, write_string, write_var_int,
 };
 use crate::error::PingError;
-use crate::error::PingError::ReadPacket;
-use bytes::{Buf, BufMut, BytesMut};
-use log::debug;
-use tokio::io::AsyncReadExt;
+use bytes::{BufMut, BytesMut};
+use tokio::io::{AsyncRead, AsyncReadExt};
 
-const MAX_PACKET_SIZE: usize = 1 << 20;
-/// Vanilla limit since 26.4 (was 255).
+const MAX_PACKET_LEN: usize = 1 << 20;
 const MAX_HANDSHAKE_HOST_LEN: usize = 1024;
 
-// Packets
-pub(crate) fn write_ping_handshake(
-    buffer: &mut BytesMut,
-    hostname: &str,
-    port: u16,
-    protocol_version: i32,
-) -> Result<(), PingError> {
-    if hostname.len() > MAX_HANDSHAKE_HOST_LEN {
-        return Err(PingError::HandshakeHostTooLong {
-            len: hostname.len(),
-        });
-    }
-    let payload_len = 1
-        + var_int_len(protocol_version)
-        + var_int_len(hostname.len() as i32)
-        + hostname.len()
-        + 2
-        + var_int_len(1);
-    write_var_int(buffer, payload_len as i32);
-    buffer.put_u8(0x00);
-    write_var_int(buffer, protocol_version); // protocol version
-    write_string(buffer, hostname);
-    buffer.put_u16(port); // Server Port
-    write_var_int(buffer, 1); // next state = 1 status
-    Ok(())
-}
-
-pub(crate) fn write_ping_request(buffer: &mut BytesMut) {
-    write_var_int(buffer, 1); // length
-    write_var_int(buffer, 0x00); // packet id
-}
+const HANDSHAKE_PACKET_ID: u8 = 0x00;
+const STATUS_REQUEST_PACKET_ID: u8 = 0x00;
+const STATUS_STATE: i32 = 1;
 
 pub(crate) struct Packet {
-    id: u8,
+    pub id: i32,
     pub data: BytesMut,
 }
 
-impl Packet {
-    pub fn new(id: u8, data: BytesMut) -> Packet {
-        Packet { id, data }
+pub(crate) fn build_status_request(
+    host: &str,
+    port: u16,
+    protocol_version: i32,
+) -> Result<BytesMut, PingError> {
+    if host.len() > MAX_HANDSHAKE_HOST_LEN {
+        return Err(PingError::HandshakeHostTooLong { len: host.len() });
     }
 
-    pub fn id(&self) -> u8 {
-        self.id
-    }
+    let mut handshake = BytesMut::new();
+    handshake.put_u8(HANDSHAKE_PACKET_ID);
+    write_var_int(&mut handshake, protocol_version);
+    write_string(&mut handshake, host);
+    handshake.put_u16(port);
+    write_var_int(&mut handshake, STATUS_STATE);
+
+    let mut request = BytesMut::new();
+    write_packet(&mut request, &handshake);
+    write_packet(&mut request, &[STATUS_REQUEST_PACKET_ID]);
+    Ok(request)
 }
 
-fn decode_var_int_prefix(buf: &[u8]) -> Result<Option<(i32, usize)>, PingError> {
-    let mut result = 0i32;
-    for (index, byte) in buf.iter().enumerate().take(5) {
-        result |= ((*byte & DATA_MASK) as i32) << (index * 7);
-        if *byte & CONTINUATION_BIT == 0 {
-            return Ok(Some((result, index + 1)));
-        }
-    }
-    if buf.len() >= 5 {
-        return Err(ReadPacket("Shift security"));
-    }
-    Ok(None)
+pub(crate) fn write_packet(buffer: &mut BytesMut, packet: &[u8]) {
+    write_var_int(buffer, packet.len() as i32);
+    buffer.put_slice(packet);
 }
 
-#[inline]
-async fn fill_buf<R: AsyncReadExt + Unpin>(
-    stream: &mut R,
-    buf: &mut BytesMut,
-) -> Result<(), PingError> {
-    if stream.read_buf(buf).await.map_err(|e| {
-        debug!("Read packet error 2 {e}");
-        e
-    })? == 0
-    {
-        return Err(ReadPacket("Unexpected EOF"));
-    }
-    Ok(())
-}
-
-pub(crate) async fn read_packet<R: AsyncReadExt + Unpin>(
-    stream: &mut R,
+pub(crate) async fn read_packet(
+    stream: &mut (impl AsyncRead + Unpin),
 ) -> Result<Packet, PingError> {
-    let mut buf = BytesMut::with_capacity(256);
+    let mut buffer = BytesMut::with_capacity(256);
 
-    // Reads in large chunks: the first read already holds
-    // the length VarInt and usually the whole packet.
     let length = loop {
-        if let Some((value, width)) = decode_var_int_prefix(&buf)? {
-            buf.advance(width);
-            break value;
+        if let Some(length) = try_read_length(&mut buffer)? {
+            break length;
         }
-        fill_buf(stream, &mut buf).await?;
+        read_more(stream, &mut buffer).await?;
     };
-    if length < 0 || length as usize > MAX_PACKET_SIZE {
-        return Err(ReadPacket("packet too big"));
+
+    buffer.reserve(length.saturating_sub(buffer.len()));
+    while buffer.len() < length {
+        read_more(stream, &mut buffer).await?;
+    }
+    buffer.truncate(length);
+
+    let id = read_var_int(&mut buffer)?;
+    Ok(Packet { id, data: buffer })
+}
+
+/// `None` while the length is not fully received.
+fn try_read_length(buffer: &mut BytesMut) -> Result<Option<usize>, PingError> {
+    let has_last_byte = buffer.iter().any(|byte| byte & CONTINUATION_BIT == 0);
+    if !has_last_byte && buffer.len() < MAX_VAR_INT_LEN {
+        return Ok(None);
     }
 
-    let length = length as usize;
-    buf.reserve(length.saturating_sub(buf.len()));
-
-    // The payload start may already sit in memory,
-    // so only the missing bytes get fetched.
-    while buf.len() < length {
-        fill_buf(stream, &mut buf).await?;
+    match usize::try_from(read_var_int(buffer)?) {
+        Ok(length) if length <= MAX_PACKET_LEN => Ok(Some(length)),
+        _ => Err(PingError::ReadPacket("packet too big")),
     }
+}
 
-    // Take the whole packet without splitting: split would share the
-    // allocation and force a copy later when building the JSON string.
-    let mut data = std::mem::replace(&mut buf, BytesMut::new());
-    data.truncate(length);
-    let packet_id = read_var_int(&mut data)? as u8;
-
-    Ok(Packet::new(packet_id, data))
+async fn read_more(
+    stream: &mut (impl AsyncRead + Unpin),
+    buffer: &mut BytesMut,
+) -> Result<(), PingError> {
+    match stream.read_buf(buffer).await? {
+        0 => Err(PingError::ReadPacket("unexpected end of stream")),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bytes::BytesMut;
+    use tokio::io::AsyncWriteExt;
 
     #[test]
-    fn test_write_ping_handshake() {
-        let mut buffer = BytesMut::new();
-        write_ping_handshake(&mut buffer, "example.com", 25565, 775).unwrap();
-
-        // Should have length prefix + handshake data
-        assert!(!buffer.is_empty());
-
-        // Verify we can read the length
-        let mut data = buffer.clone().freeze();
-        let length = read_var_int(&mut data).unwrap();
-        assert_eq!(length as usize, data.len());
+    fn test_build_status_request() {
+        let request = build_status_request("mc.fr", 25565, 778).unwrap();
+        let handshake = b"\x0c\x00\x8a\x06\x05mc.fr\x63\xdd\x01";
+        let status_request = b"\x01\x00";
+        assert_eq!(request, [&handshake[..], status_request].concat());
     }
 
     #[test]
-    fn test_write_ping_handshake_too_long() {
-        let mut buffer = BytesMut::new();
-        let long = "a".repeat(MAX_HANDSHAKE_HOST_LEN + 1);
-        let err = write_ping_handshake(&mut buffer, &long, 25565, 775).unwrap_err();
-        assert!(matches!(err, PingError::HandshakeHostTooLong { len: 1025 }));
-        assert!(buffer.is_empty());
-    }
-
-    #[test]
-    fn test_write_ping_request() {
-        let mut buffer = BytesMut::new();
-        write_ping_request(&mut buffer);
-
-        let mut data = buffer.freeze();
-        let length = read_var_int(&mut data).unwrap();
-        assert_eq!(length, 1); // packet length
-
-        let packet_id = read_var_int(&mut data).unwrap();
-        assert_eq!(packet_id, 0x00); // status request packet id
-    }
-
-    #[test]
-    fn test_packet_new_and_id() {
-        let packet = Packet::new(0x01, BytesMut::from(&b"test"[..]));
-        assert_eq!(packet.id(), 0x01);
+    fn test_build_status_request_rejects_long_host() {
+        let host = "a".repeat(MAX_HANDSHAKE_HOST_LEN + 1);
+        assert!(matches!(
+            build_status_request(&host, 25565, 778),
+            Err(PingError::HandshakeHostTooLong { len: 1025 })
+        ));
     }
 
     #[tokio::test]
-    async fn test_read_packet_valid() {
-        let mut buffer = BytesMut::new();
-        write_ping_request(&mut buffer);
-        let data = buffer.freeze();
+    async fn test_read_packet_received_byte_by_byte() {
+        let data = [7; 200];
+        let mut bytes = BytesMut::new();
+        write_packet(&mut bytes, &[&[0x05], &data[..]].concat());
 
-        let mut reader = &data[..];
-        let packet = read_packet(&mut reader).await.unwrap();
+        let (mut client, mut server) = tokio::io::duplex(1);
+        tokio::spawn(async move { server.write_all(&bytes).await });
 
-        assert_eq!(packet.id(), 0x00);
+        let packet = read_packet(&mut client).await.unwrap();
+        assert_eq!(packet.id, 0x05);
+        assert_eq!(packet.data, &data[..]);
+    }
+
+    #[tokio::test]
+    async fn test_read_packet_cut_short() {
+        let mut stream = &[0x05, 0x00, 0x01][..];
+        assert!(matches!(
+            read_packet(&mut stream).await,
+            Err(PingError::ReadPacket("unexpected end of stream"))
+        ));
     }
 
     #[tokio::test]
@@ -196,7 +148,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_read_packet_too_big() {
-        // VarInt(MAX_PACKET_SIZE + 1): rejected before any payload read.
         let data = BytesMut::from(&[0x81, 0x80, 0x40, 0x00][..]);
         let mut reader = &data[..];
         let result = read_packet(&mut reader).await;
@@ -208,7 +159,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_read_packet_negative_length() {
-        // VarInt(-1): rejected by the same guard.
         let data = BytesMut::from(&[0xFF, 0xFF, 0xFF, 0xFF, 0x0F][..]);
         let mut reader = &data[..];
         let result = read_packet(&mut reader).await;

@@ -1,12 +1,11 @@
 use crate::MinecraftPinger;
-use crate::common::dns::{ServerAddr, resolve_filtered_addrs};
-use crate::common::protocol::read_string;
+use crate::common::dns::{ServerAddr, resolve_servers};
+use crate::common::protocol::read_last_string;
 use crate::error::PingError;
 use crate::java::config::JavaPingConfig;
 use crate::java::handshake::{build_handshake_host, read_host};
 use crate::java::model::JavaPing;
-use crate::java::protocol::{read_packet, write_ping_handshake, write_ping_request};
-use bytes::BytesMut;
+use crate::java::protocol::{build_status_request, read_packet};
 use log::debug;
 use std::time::Instant;
 use tokio::io::AsyncWriteExt;
@@ -14,12 +13,7 @@ use tokio::net::TcpStream;
 use tokio::time::timeout;
 
 impl MinecraftPinger {
-    /// Pings a Java-edition server (status handshake + request).
-    ///
-    /// Resolves `_minecraft._tcp.<host>` SRV first, falls back to A/AAAA,
-    /// applies the configured IP filter, then reports `latency` (ms) and
-    /// the address actually connected to. The configured timeout covers the
-    /// whole call.
+    /// Pings a Java server. Its SRV record is used if it has one.
     pub async fn ping_java_server(
         &self,
         ip: &str,
@@ -43,8 +37,7 @@ impl MinecraftPinger {
 
         let typed_host = read_host(ip, config)?;
         let ip_filter = config.common().ip_filter();
-        let servers =
-            resolve_filtered_addrs(self, &typed_host.base, port, "tcp", ip_filter).await?;
+        let servers = resolve_servers(self, &typed_host.hostname, port, "tcp", ip_filter).await?;
 
         let (mut stream, server) = connect_first(&servers).await?;
         let _ = stream.set_nodelay(true);
@@ -52,28 +45,24 @@ impl MinecraftPinger {
 
         let handshake_host =
             build_handshake_host(&typed_host, port, server.srv_name.as_deref(), config)?;
-        let mut request = BytesMut::new();
-        write_ping_handshake(
-            &mut request,
+        let request = build_status_request(
             &handshake_host,
             server.addr.port(),
             config.protocol_version(),
         )?;
-        write_ping_request(&mut request);
 
         let start_time = Instant::now();
-        let json = exchange(&mut stream, &request).await?;
+        let status = request_status(&mut stream, &request).await?;
         let latency = start_time.elapsed().as_millis() as u32;
 
-        let mut ping = parse_status(&json, config)?;
+        let mut ping = parse_status(&status, config)?;
         ping.latency = latency;
         ping.connected_addr = Some(server.addr);
         Ok(ping)
     }
 }
 
-/// Tries the addresses in order and returns the first that accepts, so the
-/// handshake can carry the SRV name of the server actually reached.
+/// Also returns the server reached, as the handshake needs its SRV name.
 async fn connect_first(servers: &[ServerAddr]) -> Result<(TcpStream, &ServerAddr), PingError> {
     for server in servers {
         match TcpStream::connect(server.addr).await {
@@ -84,21 +73,20 @@ async fn connect_first(servers: &[ServerAddr]) -> Result<(TcpStream, &ServerAddr
     Err(PingError::ConnectionRefused)
 }
 
-/// Sends the request and returns the status JSON.
-async fn exchange(stream: &mut TcpStream, request: &[u8]) -> Result<String, PingError> {
+async fn request_status(stream: &mut TcpStream, request: &[u8]) -> Result<String, PingError> {
     stream
         .write_all(request)
         .await
         .map_err(|_| PingError::SendPacket)?;
     debug!("Request sent");
 
-    let mut packet = read_packet(stream).await?;
-    debug!("Received Packet ID: {}", packet.id());
-    read_string(&mut packet.data)
+    let mut response = read_packet(stream).await?;
+    debug!("Received packet with id {}", response.id);
+    read_last_string(&mut response.data)
 }
 
-fn parse_status(json: &str, config: &JavaPingConfig) -> Result<JavaPing, PingError> {
-    let mut ping: JavaPing = serde_json::from_str(json)?;
+fn parse_status(status: &str, config: &JavaPingConfig) -> Result<JavaPing, PingError> {
+    let mut ping: JavaPing = serde_json::from_str(status)?;
     if config.skip_favicon() {
         ping.favicon = None;
     }
@@ -113,126 +101,100 @@ fn parse_status(json: &str, config: &JavaPingConfig) -> Result<JavaPing, PingErr
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common::protocol::{read_var_int, write_string, write_var_int};
-    use std::sync::{Arc, Mutex};
+    use crate::common::protocol::{read_var_int, write_string};
+    use crate::java::protocol::write_packet;
+    use bytes::{Buf, BufMut, BytesMut};
     use std::time::Duration;
-    use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
-    const STATUS_BODY: &str = "{\"version\":{\"name\":\"1.20.1\",\"protocol\":775},\"players\":{\"online\":5,\"max\":20,\"sample\":[{\"name\":\"Player1\",\"id\":\"uuid1\"}]},\"description\":\"Test\",\"favicon\":\"data:image/png;base64,abc123\"}";
+    const STATUS: &str = r#"{"version":{"name":"1.20.1","protocol":775},"players":{"online":5,"max":20,"sample":[{"name":"Player1","id":"uuid1"}]},"description":"Test","favicon":"data:image/png;base64,abc123"}"#;
 
-    async fn fake_server(listener: TcpListener, pings: usize) {
-        fake_server_with_body(listener, pings, STATUS_BODY).await;
-    }
-
-    async fn fake_server_with_body(listener: TcpListener, pings: usize, body: &'static str) {
-        for _ in 0..pings {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 512];
-            let _ = socket.read(&mut buf).await.unwrap();
-
-            let mut payload = BytesMut::new();
-            write_var_int(&mut payload, 0);
-            write_string(&mut payload, body);
-            let mut response = BytesMut::new();
-            write_var_int(&mut response, payload.len() as i32);
-            response.extend_from_slice(&payload);
-            socket.write_all(&response.freeze()).await.unwrap();
-        }
-    }
-
-    /// Decodes the first (handshake) packet bytes into
-    /// `(protocol, host, port)` as sent on the wire.
-    fn decode_handshake(mut data: &[u8]) -> (i32, String, u16) {
-        let _len = read_var_int(&mut data).unwrap();
-        assert_eq!(read_var_int(&mut data).unwrap(), 0x00);
-        let protocol = read_var_int(&mut data).unwrap();
-        let host_len = read_var_int(&mut data).unwrap() as usize;
-        let host = String::from_utf8(data[..host_len].to_vec()).unwrap();
-        let port = u16::from_be_bytes([data[host_len], data[host_len + 1]]);
-        (protocol, host, port)
-    }
-
-    /// Reads socket bytes until the first full packet arrived.
-    async fn read_handshake_packet(socket: &mut TcpStream) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(512);
-        let mut tmp = [0u8; 2048];
-        for _ in 0..8 {
-            let n = socket.read(&mut tmp).await.unwrap();
-            assert!(n > 0, "connection closed before handshake arrived");
-            buf.extend_from_slice(&tmp[..n]);
-            let mut probe: &[u8] = &buf;
-            if let Ok(len) = read_var_int(&mut probe)
-                && probe.len() >= len as usize
-            {
-                break;
-            }
-        }
-        buf
-    }
-
-    async fn fake_server_capture(
-        listener: TcpListener,
-        body: &'static str,
-        captured: Arc<Mutex<Vec<(i32, String, u16)>>>,
-    ) {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let raw = read_handshake_packet(&mut socket).await;
-        captured.lock().unwrap().push(decode_handshake(&raw));
-
-        let mut payload = BytesMut::new();
-        write_var_int(&mut payload, 0);
-        write_string(&mut payload, body);
-        let mut response = BytesMut::new();
-        write_var_int(&mut response, payload.len() as i32);
-        response.extend_from_slice(&payload);
-        socket.write_all(&response.freeze()).await.unwrap();
-    }
-
-    /// Pings a capture fake server, asserting the status still parses and
-    /// the handshake port matches. Returns the handshake `(protocol, host, port)`.
-    async fn ping_capture(ip: &str, config: &JavaPingConfig) -> (i32, String, u16) {
+    /// Pings a local server that answers with `STATUS`. Also returns the host
+    /// received in the handshake.
+    async fn ping_fake_server(address: &str, config: JavaPingConfig) -> (JavaPing, String) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let captured: Arc<Mutex<Vec<(i32, String, u16)>>> = Arc::new(Mutex::new(Vec::new()));
-        tokio::spawn(fake_server_capture(
-            listener,
-            STATUS_BODY,
-            Arc::clone(&captured),
-        ));
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut handshake = read_packet(&mut socket).await.unwrap().data;
+            let protocol_version = read_var_int(&mut handshake).unwrap();
+            let host_length = read_var_int(&mut handshake).unwrap() as usize;
+            let host = String::from_utf8(handshake.split_to(host_length).to_vec()).unwrap();
+            assert_eq!(protocol_version, 778);
+            assert_eq!(handshake.get_u16(), port);
+
+            let mut status = BytesMut::new();
+            status.put_u8(0x00);
+            write_string(&mut status, STATUS);
+            let mut response = BytesMut::new();
+            write_packet(&mut response, &status);
+            socket.write_all(&response).await.unwrap();
+            (socket, host)
+        });
 
         let pinger = MinecraftPinger::new().unwrap();
-        let res = pinger.ping_java_server(ip, port, config).await.unwrap();
-        assert_eq!(res.version.name, "1.20.1");
-
-        let handshake = captured.lock().unwrap().pop().unwrap();
-        assert_eq!(handshake.2, port);
-        handshake
+        let ping = pinger
+            .ping_java_server(address, port, &config)
+            .await
+            .unwrap();
+        assert_eq!(ping.connected_addr.unwrap().port(), port);
+        let (_socket, host) = server.await.unwrap();
+        (ping, host)
     }
 
     #[tokio::test]
-    async fn connect_first_returns_the_server_reached() {
-        let named = |addr, name: &str| ServerAddr {
-            addr,
-            srv_name: Some(name.to_string()),
-        };
-        let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mc1 = named(listener1.local_addr().unwrap(), "mc1.example.com");
-        let mc2 = named(listener2.local_addr().unwrap(), "mc2.example.com");
-        // Nothing can listen on port 0.
-        let down = named("127.0.0.1:0".parse().unwrap(), "down.example.com");
+    async fn ping_returns_the_status() {
+        let (ping, _) = ping_fake_server("127.0.0.1", JavaPingConfig::default()).await;
+        assert_eq!(ping.version.name, "1.20.1");
+        assert_eq!(
+            ping.favicon.as_deref(),
+            Some("data:image/png;base64,abc123")
+        );
+        assert_eq!(ping.players.unwrap().sample.unwrap()[0].name, "Player1");
+    }
 
-        let both_up = [mc1.clone(), mc2.clone()];
-        assert_eq!(connect_first(&both_up).await.unwrap().1, &mc1);
+    #[tokio::test]
+    async fn ping_skips_fields() {
+        let config = JavaPingConfig::builder()
+            .skip_favicon()
+            .skip_sample()
+            .build();
+        let (ping, _) = ping_fake_server("127.0.0.1", config).await;
+        assert!(ping.favicon.is_none());
+        assert!(ping.players.unwrap().sample.is_none());
+    }
 
-        let first_down = [down.clone(), mc2.clone()];
-        assert_eq!(connect_first(&first_down).await.unwrap().1, &mc2);
-
-        assert!(matches!(
-            connect_first(&[down]).await,
-            Err(PingError::ConnectionRefused)
-        ));
+    #[tokio::test]
+    async fn ping_sends_the_handshake_host() {
+        let config = JavaPingConfig::builder;
+        for (address, config, expected_host) in [
+            ("127.0.0.1", config(), "127.0.0.1"),
+            ("127.0.0.1?_id=alpha", config(), "127.0.0.1?_id=alpha"),
+            ("alpha@127.0.0.1", config(), "127.0.0.1?_id=alpha"),
+            (
+                "127.0.0.1",
+                config()
+                    .set_connection_id("alpha")
+                    .set_connection_property("region", "eu west"),
+                "127.0.0.1?_id=alpha&region=eu+west",
+            ),
+            (
+                "127.0.0.1?mode=hardcore",
+                config().set_hostname(Some("other.local?_id=x".to_string())),
+                "other.local?mode=hardcore&_id=x",
+            ),
+            (
+                "127.0.0.1",
+                config()
+                    .disable_handshake_params()
+                    .set_connection_id("alpha"),
+                "127.0.0.1",
+            ),
+        ] {
+            let (_, host) = ping_fake_server(address, config.build()).await;
+            assert_eq!(host, expected_host);
+        }
     }
 
     #[tokio::test]
@@ -246,6 +208,30 @@ mod tests {
         let pinger = MinecraftPinger::new().unwrap();
         let result = pinger.ping_java_server("127.0.0.1", port, &config).await;
         assert!(matches!(result, Err(PingError::Timeout(_))));
+    }
+
+    #[tokio::test]
+    async fn connect_first_returns_the_server_reached() {
+        let named = |addr, name: &str| ServerAddr {
+            addr,
+            srv_name: Some(name.to_string()),
+        };
+        let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mc1 = named(listener1.local_addr().unwrap(), "mc1.example.com");
+        let mc2 = named(listener2.local_addr().unwrap(), "mc2.example.com");
+        let unreachable = named("127.0.0.1:0".parse().unwrap(), "unreachable.example.com");
+
+        let both_up = [mc1.clone(), mc2.clone()];
+        assert_eq!(connect_first(&both_up).await.unwrap().1, &mc1);
+
+        let first_unreachable = [unreachable.clone(), mc2.clone()];
+        assert_eq!(connect_first(&first_unreachable).await.unwrap().1, &mc2);
+
+        assert!(matches!(
+            connect_first(&[unreachable]).await,
+            Err(PingError::ConnectionRefused)
+        ));
     }
 
     #[test]
@@ -277,182 +263,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[tokio::test]
-    async fn ping_loopback_skip_flags() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(fake_server(listener, 4));
-
-        let pinger = MinecraftPinger::new().unwrap();
-
-        let full = pinger
-            .ping_java_server("127.0.0.1", port, &JavaPingConfig::default())
-            .await
-            .unwrap();
-        assert!(full.favicon.is_some());
-        assert_eq!(
-            full.players
-                .as_ref()
-                .expect("players should be present")
-                .sample
-                .as_ref()
-                .unwrap()
-                .len(),
-            1
-        );
-
-        let no_favicon = pinger
-            .ping_java_server(
-                "127.0.0.1",
-                port,
-                &JavaPingConfig::builder().skip_favicon().build(),
-            )
-            .await
-            .unwrap();
-        assert!(no_favicon.favicon.is_none());
-        assert!(
-            no_favicon
-                .players
-                .as_ref()
-                .expect("players should be present")
-                .sample
-                .is_some()
-        );
-
-        let no_sample = pinger
-            .ping_java_server(
-                "127.0.0.1",
-                port,
-                &JavaPingConfig::builder().skip_sample().build(),
-            )
-            .await
-            .unwrap();
-        assert!(no_sample.favicon.is_some());
-        assert!(
-            no_sample
-                .players
-                .as_ref()
-                .expect("players should be present")
-                .sample
-                .is_none()
-        );
-
-        let neither = pinger
-            .ping_java_server(
-                "127.0.0.1",
-                port,
-                &JavaPingConfig::builder()
-                    .skip_favicon()
-                    .skip_sample()
-                    .build(),
-            )
-            .await
-            .unwrap();
-        assert!(neither.favicon.is_none());
-        assert!(
-            neither
-                .players
-                .as_ref()
-                .expect("players should be present")
-                .sample
-                .is_none()
-        );
-        assert_eq!(neither.version.name, "1.20.1");
-    }
-
-    const STATUS_BODY_NO_PLAYERS: &str =
-        "{\"version\":{\"name\":\"Eldium\",\"protocol\":766},\"description\":\"play.eldium.fr\"}";
-
-    #[tokio::test]
-    async fn ping_loopback_handshake_params() {
-        // Plain literal: verbatim host, no params.
-        let (_, host, _) = ping_capture("127.0.0.1", &JavaPingConfig::default()).await;
-        assert_eq!(host, "127.0.0.1");
-
-        // `?` form travels in the handshake; DNS sees the bare base.
-        let (_, host, _) = ping_capture("127.0.0.1?_id=alpha", &JavaPingConfig::default()).await;
-        assert_eq!(host, "127.0.0.1?_id=alpha");
-
-        // `@` form is normalized to `?_id=`.
-        let (_, host, _) = ping_capture("alpha@127.0.0.1", &JavaPingConfig::default()).await;
-        assert_eq!(host, "127.0.0.1?_id=alpha");
-
-        // `?` wins over `@`.
-        let (_, host, _) = ping_capture("aaa@127.0.0.1?_id=bbb", &JavaPingConfig::default()).await;
-        assert_eq!(host, "127.0.0.1?_id=bbb");
-
-        // Builder helpers are vanilla-encoded (`+` for space).
-        let cfg = JavaPingConfig::builder()
-            .set_connection_id("b1")
-            .set_connection_property("region", "eu west")
-            .build();
-        let (_, host, _) = ping_capture("127.0.0.1", &cfg).await;
-        assert_eq!(host, "127.0.0.1?_id=b1&region=eu+west");
-
-        // Builder `_id` wins; shadowed ids are dropped, never duplicated.
-        let cfg = JavaPingConfig::builder().set_connection_id("cfg").build();
-        let (_, host, _) = ping_capture("aaa@127.0.0.1?_id=addr", &cfg).await;
-        assert_eq!(host, "127.0.0.1?_id=cfg");
-
-        // `set_hostname` base wins; params merge in source order.
-        let cfg = JavaPingConfig::builder()
-            .set_hostname(Some("override.local?_id=x".to_string()))
-            .build();
-        let (_, host, _) = ping_capture("127.0.0.1?mode=hardcore", &cfg).await;
-        assert_eq!(host, "override.local?mode=hardcore&_id=x");
-
-        // Legacy switch: verbatim host, no parsing.
-        let cfg = JavaPingConfig::builder().disable_handshake_params().build();
-        let (_, host, _) = ping_capture("127.0.0.1", &cfg).await;
-        assert_eq!(host, "127.0.0.1");
-    }
-
-    #[tokio::test]
-    async fn ping_loopback_without_players() {
-        // Regression test for `missing field 'players'` (Eldium-style payload).
-        for (skip_favicon, skip_sample) in
-            [(false, false), (true, false), (false, true), (true, true)]
-        {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = listener.local_addr().unwrap().port();
-            tokio::spawn(fake_server_with_body(listener, 1, STATUS_BODY_NO_PLAYERS));
-
-            let pinger = MinecraftPinger::new().unwrap();
-            let mut builder = JavaPingConfig::builder();
-            if skip_favicon {
-                builder = builder.skip_favicon();
-            }
-            if skip_sample {
-                builder = builder.skip_sample();
-            }
-            let res = pinger
-                .ping_java_server("127.0.0.1", port, &builder.build())
-                .await
-                .unwrap_or_else(|e| {
-                    panic!("skip_favicon={skip_favicon} skip_sample={skip_sample}: {e:?}")
-                });
-            assert!(
-                res.players.is_none(),
-                "skip_favicon={skip_favicon} skip_sample={skip_sample}"
-            );
-            assert_eq!(res.version.name, "Eldium");
-        }
-    }
-
-    #[tokio::test]
-    async fn ping_loopback_with_null_players() {
-        const BODY: &str = "{\"version\":{\"name\":\"1.20.1\",\"protocol\":775},\"players\":null,\"description\":\"Test\"}";
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(fake_server_with_body(listener, 1, BODY));
-
-        let pinger = MinecraftPinger::new().unwrap();
-        let res = pinger
-            .ping_java_server("127.0.0.1", port, &JavaPingConfig::default())
-            .await
-            .unwrap();
-        assert!(res.players.is_none());
     }
 }

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-/// Server MOTD: either a legacy plain string or a JSON chat component.
+/// MOTD of a Java server.
 #[derive(Serialize)]
 #[serde(untagged)]
 pub enum Description {
@@ -15,16 +15,15 @@ impl Default for Description {
 }
 
 impl Description {
-    /// Renders the MOTD as plain text (formatting codes stripped).
+    /// The text without the JSON formatting. `§` codes are kept.
     pub fn to_plain_text(&self) -> String {
         match self {
-            Description::Plain(s) => s.clone(),
-            Description::Component(c) => c.to_plain_text(),
+            Description::Plain(text) => text.clone(),
+            Description::Component(component) => component.to_plain_text(),
         }
     }
 }
 
-/// A JSON chat component: object, raw string, or nested array.
 #[derive(Serialize)]
 #[serde(untagged)]
 pub enum TextComponent {
@@ -64,27 +63,25 @@ pub enum TextComponent {
 }
 
 impl TextComponent {
-    /// Renders the component (and nested `extra`) as plain text.
+    /// The text of the component and its children. `§` codes are kept.
     pub fn to_plain_text(&self) -> String {
-        let mut out = String::new();
-        self.write_plain_text(&mut out);
-        out
+        let mut text = String::new();
+        self.append_plain_text(&mut text);
+        text
     }
 
-    fn write_plain_text(&self, out: &mut String) {
+    fn append_plain_text(&self, output: &mut String) {
         match self {
-            TextComponent::String(s) => out.push_str(s),
+            TextComponent::String(text) => output.push_str(text),
             TextComponent::Array(items) => {
                 for item in items {
-                    item.write_plain_text(out);
+                    item.append_plain_text(output);
                 }
             }
             TextComponent::Object { text, extra, .. } => {
-                out.push_str(text);
-                if let Some(extra) = extra {
-                    for item in extra {
-                        item.write_plain_text(out);
-                    }
+                output.push_str(text);
+                for item in extra.iter().flatten() {
+                    item.append_plain_text(output);
                 }
             }
         }

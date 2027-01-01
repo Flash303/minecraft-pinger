@@ -1,7 +1,7 @@
 use crate::MinecraftPinger;
 use crate::bedrock::model::BedrockPing;
-use crate::bedrock::protocol::{create_ping, read_response};
-use crate::common::dns::resolve_filtered_addrs;
+use crate::bedrock::protocol::{build_ping, parse_pong};
+use crate::common::dns::resolve_servers;
 use crate::config::PingConfig;
 use crate::error::PingError;
 use log::debug;
@@ -11,10 +11,10 @@ use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
 impl MinecraftPinger {
-    /// Pings a Bedrock server with a fresh UDP socket.
+    /// Pings a Bedrock server.
     ///
-    /// For batch scans, prefer [`ping_bedrock_with_socket`](Self::ping_bedrock_with_socket)
-    /// on a shared socket instead of binding one socket per ping.
+    /// Opens a UDP socket for each call: to ping many servers, prefer
+    /// [`ping_bedrock_with_socket`](Self::ping_bedrock_with_socket).
     pub async fn ping_bedrock_server(
         &self,
         ip: &str,
@@ -26,14 +26,11 @@ impl MinecraftPinger {
             .await
     }
 
-    /// Pings a Bedrock server through a caller-provided UDP socket.
+    /// Pings a Bedrock server through your own UDP socket, which can be shared
+    /// between pings.
     ///
-    /// Share one (or a pool of) `Arc<UdpSocket>` across scans to avoid
-    /// binding a socket and consuming an ephemeral port per ping.
-    /// Replies are matched by sender address; concurrent pings to the
-    /// *same* address on one socket cannot be told apart (the client
-    /// GUID is not echoed by the pong), so use one socket per concurrent
-    /// target or accept that ambiguity.
+    /// Replies are matched by address only: do not ping the same address twice
+    /// at once on one socket.
     pub async fn ping_bedrock_with_socket(
         &self,
         socket: &UdpSocket,
@@ -43,43 +40,51 @@ impl MinecraftPinger {
     ) -> Result<BedrockPing, PingError> {
         timeout(config.timeout(), async {
             debug!("Pinging bedrock server {}:{}", ip, port);
-            let servers = resolve_filtered_addrs(self, ip, port, "udp", config.ip_filter()).await?;
+            let servers = resolve_servers(self, ip, port, "udp", config.ip_filter()).await?;
             let target = servers.first().ok_or(PingError::ConnectionRefused)?.addr;
-            exchange(socket, target).await
+            request_status(socket, target).await
         })
         .await?
     }
 }
 
-async fn exchange(socket: &UdpSocket, target: SocketAddr) -> Result<BedrockPing, PingError> {
+async fn request_status(socket: &UdpSocket, target: SocketAddr) -> Result<BedrockPing, PingError> {
     let start_time = Instant::now();
     socket
-        .send_to(&create_ping()?, target)
+        .send_to(&build_ping()?, target)
         .await
         .map_err(|_| PingError::SendPacket)?;
 
-    // A shared socket may carry other traffic: only accept the target reply.
     let mut buffer = [0u8; 4096];
-    let len = loop {
-        let (len, from) = socket
-            .recv_from(&mut buffer)
-            .await
-            .map_err(|_| PingError::ConnectionRefused)?;
-        if from == target {
-            break len;
-        }
-    };
+    let length = receive_from(socket, target, &mut buffer).await?;
     let latency = start_time.elapsed().as_millis() as u32;
 
-    // A full buffer means the datagram may have been cut.
-    if len == buffer.len() {
+    let may_be_truncated = length == buffer.len();
+    if may_be_truncated {
         return Err(PingError::ReadPacket("truncated response"));
     }
 
-    let mut ping = read_response(&mut &buffer[..len])?;
+    let mut ping = parse_pong(&buffer[..length])?;
     ping.latency = latency;
     ping.connected_addr = Some(target);
     Ok(ping)
+}
+
+/// Skips the packets of other servers, as the socket may be shared.
+async fn receive_from(
+    socket: &UdpSocket,
+    target: SocketAddr,
+    buffer: &mut [u8],
+) -> Result<usize, PingError> {
+    loop {
+        let (length, sender) = socket
+            .recv_from(buffer)
+            .await
+            .map_err(|_| PingError::ConnectionRefused)?;
+        if sender == target {
+            return Ok(length);
+        }
+    }
 }
 
 #[cfg(test)]

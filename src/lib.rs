@@ -1,8 +1,4 @@
-//! High-performance, asynchronous Minecraft server pinger.
-//!
-//! Supports Java (status protocol) and Bedrock (unconnected pong) editions.
-//! [`MinecraftPinger`] owns the shared DNS resolver; clone it freely,
-//! it is cheap (`Arc`-backed).
+//! Asynchronous pinger for Minecraft servers, Java and Bedrock.
 //!
 #![cfg_attr(feature = "java", doc = "```rust,no_run")]
 #![cfg_attr(not(feature = "java"), doc = "```rust,ignore")]
@@ -33,7 +29,6 @@ pub mod bedrock;
 #[cfg(feature = "java")]
 pub mod java;
 
-// Require at least one feature to be enabled
 #[cfg(not(any(feature = "java", feature = "bedrock")))]
 compile_error!("At least one of the 'java' or 'bedrock' features must be enabled");
 
@@ -43,17 +38,16 @@ use hickory_resolver::config::{CLOUDFLARE, ResolverConfig};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use std::sync::Arc;
 
-/// Shared entry point for pinging Minecraft servers.
+/// Pings Minecraft servers.
 ///
-/// Holds the DNS resolver (SRV + A/AAAA, Cloudflare) behind an `Arc`,
-/// so cloning is cheap. Create once, reuse for batch scans.
+/// Create it once and reuse it: clones are cheap and share the DNS resolver.
 #[derive(Debug, Clone)]
 pub struct MinecraftPinger {
     dns_resolver: Arc<Resolver<TokioRuntimeProvider>>,
 }
 
 impl MinecraftPinger {
-    /// Builds a pinger with the default shared DNS resolver.
+    /// Uses the DNS servers of Cloudflare.
     pub fn new() -> Result<Self, PingError> {
         let resolver = Resolver::builder_with_config(
             ResolverConfig::udp_and_tcp(&CLOUDFLARE),

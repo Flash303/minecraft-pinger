@@ -3,12 +3,9 @@ use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::str::FromStr;
 
-/// Parsed Bedrock (RakNet unconnected pong) status.
+/// Status of a Bedrock server.
 ///
-/// Field order follows the `;`-separated pong string. Optional trailing
-/// fields are `None` when the server omits them. Parse from `&str`
-/// without intermediate allocation via `TryFrom<&str>` (`String` kept
-/// as a convenience wrapper).
+/// The optional fields are `None` when the server does not send them.
 #[derive(Debug, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct BedrockPing {
@@ -25,53 +22,34 @@ pub struct BedrockPing {
     pub port: Option<u16>,
     pub unknown_val: Option<u32>,
 
+    /// In milliseconds.
     #[serde(skip_deserializing)]
     pub latency: u32,
 
-    #[serde(skip_serializing, skip_deserializing)]
+    #[serde(skip)]
     pub connected_addr: Option<SocketAddr>,
 }
 
 impl FromStr for BedrockPing {
     type Err = PingError;
 
-    fn from_str(data: &str) -> Result<Self, Self::Err> {
-        let mut parts = data.split(';');
-
-        let edition = parts.next().ok_or(PingError::ParseResponse)?.to_owned();
-        let motd = parts.next().ok_or(PingError::ParseResponse)?.to_owned();
-        let protocol_version = parts
-            .next()
-            .ok_or(PingError::ParseResponse)?
-            .parse()
-            .unwrap_or(0);
-        let version = parts.next().ok_or(PingError::ParseResponse)?.to_owned();
-        let current_players = parts
-            .next()
-            .ok_or(PingError::ParseResponse)?
-            .parse()
-            .unwrap_or(0);
-        let max_players = parts
-            .next()
-            .ok_or(PingError::ParseResponse)?
-            .parse()
-            .unwrap_or(0);
-        let server_id = parts.next().ok_or(PingError::ParseResponse)?.to_owned();
-        let map_name = parts.next().ok_or(PingError::ParseResponse)?.to_owned();
+    fn from_str(status: &str) -> Result<Self, Self::Err> {
+        let mut fields = status.split(';');
+        let mut required = || fields.next().ok_or(PingError::ParseResponse);
 
         Ok(BedrockPing {
-            edition,
-            motd,
-            protocol_version,
-            version,
-            current_players,
-            max_players,
-            server_id,
-            map_name,
-            game_mode: parts.next().unwrap_or_default().to_owned(),
-            numeric_id: parts.next().and_then(|part| part.parse().ok()),
-            port: parts.next().and_then(|part| part.parse().ok()),
-            unknown_val: parts.next().and_then(|part| part.parse().ok()),
+            edition: required()?.to_owned(),
+            motd: required()?.to_owned(),
+            protocol_version: required()?.parse().unwrap_or_default(),
+            version: required()?.to_owned(),
+            current_players: required()?.parse().unwrap_or_default(),
+            max_players: required()?.parse().unwrap_or_default(),
+            server_id: required()?.to_owned(),
+            map_name: required()?.to_owned(),
+            game_mode: fields.next().unwrap_or_default().to_owned(),
+            numeric_id: fields.next().and_then(|field| field.parse().ok()),
+            port: fields.next().and_then(|field| field.parse().ok()),
+            unknown_val: fields.next().and_then(|field| field.parse().ok()),
             latency: 0,
             connected_addr: None,
         })
@@ -81,16 +59,16 @@ impl FromStr for BedrockPing {
 impl TryFrom<&str> for BedrockPing {
     type Error = PingError;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
-        BedrockPing::from_str(value)
+    fn try_from(status: &str) -> Result<Self, Self::Error> {
+        status.parse()
     }
 }
 
 impl TryFrom<String> for BedrockPing {
     type Error = PingError;
 
-    fn try_from(data: String) -> Result<Self, Self::Error> {
-        Self::from_str(data.as_str())
+    fn try_from(status: String) -> Result<Self, Self::Error> {
+        status.parse()
     }
 }
 
@@ -214,7 +192,6 @@ mod tests {
         assert_eq!(deserialized.numeric_id, ping.numeric_id);
         assert_eq!(deserialized.port, ping.port);
         assert_eq!(deserialized.unknown_val, ping.unknown_val);
-        // latency is skipped in deserialization
         assert_eq!(deserialized.latency, 0);
     }
 

@@ -28,80 +28,70 @@ impl ServerAddr {
     }
 }
 
-fn is_ldh(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || byte == b'.'
-}
-
-fn parse_host(host: &str) -> Result<Name, PingError> {
-    if host.contains(['\\', '*']) {
-        return Err(PingError::DnsParse(NetError::Proto(ProtoError::from(
-            format!("hostname contains an illegal character: {host}"),
-        ))));
-    }
-
-    if host.is_ascii() && host.bytes().all(is_ldh) {
-        return Name::from_ascii(host).map_err(|e| PingError::DnsParse(e.into()));
-    }
-
-    Name::from_utf8(host).map_err(|e| PingError::DnsParse(e.into()))
-}
-
-pub(crate) async fn resolve_filtered_addrs(
+pub(crate) async fn resolve_servers(
     pinger: &MinecraftPinger,
     host: &str,
     default_port: u16,
-    protocol: &str,
+    transport: &str,
     ip_filter: Option<&Arc<IpFilter>>,
 ) -> Result<Vec<ServerAddr>, PingError> {
-    let servers = resolve_all_addrs(pinger, host, default_port, protocol).await?;
+    let servers = find_servers(pinger, host, default_port, transport).await?;
+    match ip_filter {
+        Some(is_allowed) => keep_allowed(servers, is_allowed),
+        None => Ok(servers),
+    }
+}
 
-    let Some(filter) = ip_filter.map(Arc::as_ref) else {
-        return Ok(servers);
-    };
-
-    let (allowed, rejected): (Vec<ServerAddr>, Vec<ServerAddr>) = servers
+fn keep_allowed(
+    servers: Vec<ServerAddr>,
+    is_allowed: &Arc<IpFilter>,
+) -> Result<Vec<ServerAddr>, PingError> {
+    let (allowed, rejected): (Vec<_>, Vec<_>) = servers
         .into_iter()
-        .partition(|server| filter(server.addr.ip()));
+        .partition(|server| is_allowed(server.addr.ip()));
 
     if !rejected.is_empty() {
         debug!("IP filter rejected addresses: {:?}", rejected);
     }
-
     if allowed.is_empty() {
-        return Err(PingError::BlockedEndpoint(
-            rejected.iter().map(|server| server.addr.ip()).collect(),
-        ));
+        let rejected_ips = rejected.iter().map(|server| server.addr.ip()).collect();
+        return Err(PingError::BlockedEndpoint(rejected_ips));
     }
-
     Ok(allowed)
 }
 
-async fn resolve_all_addrs(
+async fn find_servers(
     pinger: &MinecraftPinger,
     host: &str,
     default_port: u16,
-    protocol: &str,
+    transport: &str,
 ) -> Result<Vec<ServerAddr>, PingError> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
+    if let Ok(ip) = host.parse() {
         return Ok(vec![ServerAddr::without_srv(ip, default_port)]);
     }
 
-    let servers = resolve_srv(pinger, host, protocol).await;
-    if !servers.is_empty() {
-        return Ok(servers);
+    let srv_servers = resolve_srv(pinger, host, transport).await;
+    if !srv_servers.is_empty() {
+        return Ok(srv_servers);
     }
 
-    // Fallback - Resolve from A or AAAA ... Not SRV
-    let host_name = parse_host(host)?;
-    let ip_lookup = pinger
+    resolve_ips(pinger, host, default_port).await
+}
+
+async fn resolve_ips(
+    pinger: &MinecraftPinger,
+    host: &str,
+    port: u16,
+) -> Result<Vec<ServerAddr>, PingError> {
+    let ips = pinger
         .dns_resolver
-        .lookup_ip(host_name)
+        .lookup_ip(parse_dns_name(host)?)
         .await
         .map_err(PingError::DnsParse)?;
 
-    let servers: Vec<ServerAddr> = ip_lookup
+    let servers: Vec<ServerAddr> = ips
         .iter()
-        .map(|ip| ServerAddr::without_srv(ip, default_port))
+        .map(|ip| ServerAddr::without_srv(ip, port))
         .collect();
     if servers.is_empty() {
         return Err(PingError::DnsIpNotFound);
@@ -110,36 +100,37 @@ async fn resolve_all_addrs(
 }
 
 /// Empty when the host has no usable SRV record.
-async fn resolve_srv(pinger: &MinecraftPinger, host: &str, protocol: &str) -> Vec<ServerAddr> {
-    let Ok(srv_host) = parse_host(&format!("_minecraft._{protocol}.{host}")) else {
+async fn resolve_srv(pinger: &MinecraftPinger, host: &str, transport: &str) -> Vec<ServerAddr> {
+    let Ok(srv_host) = parse_dns_name(&format!("_minecraft._{transport}.{host}")) else {
         return Vec::new();
     };
-    let Ok(lookup) = pinger.dns_resolver.srv_lookup(srv_host).await else {
+    let Ok(srv_lookup) = pinger.dns_resolver.srv_lookup(srv_host).await else {
         return Vec::new();
     };
 
-    let mut lookups = JoinSet::new();
-    for (index, record) in lookup.answers().iter().enumerate() {
+    let mut target_lookups = JoinSet::new();
+    for (index, record) in srv_lookup.answers().iter().enumerate() {
         if let RData::SRV(srv) = &record.data {
             let pinger = pinger.clone();
             let srv = srv.clone();
-            lookups.spawn(async move { (index, resolve_srv_target(&pinger, srv).await) });
+            target_lookups.spawn(async move { (index, resolve_srv_target(&pinger, srv).await) });
         }
     }
 
-    // The lookups finish in any order, the servers must keep the SRV order.
-    let mut found = lookups.join_all().await;
-    found.sort_by_key(|(index, _)| *index);
-    found.into_iter().flat_map(|(_, servers)| servers).collect()
+    let mut servers_by_index = target_lookups.join_all().await;
+    servers_by_index.sort_by_key(|(index, _)| *index);
+    servers_by_index
+        .into_iter()
+        .flat_map(|(_, servers)| servers)
+        .collect()
 }
 
 async fn resolve_srv_target(pinger: &MinecraftPinger, srv: SRV) -> Vec<ServerAddr> {
     let srv_name = srv_name(&srv.target);
-    let Ok(ip_lookup) = pinger.dns_resolver.lookup_ip(srv.target).await else {
+    let Ok(ips) = pinger.dns_resolver.lookup_ip(srv.target).await else {
         return Vec::new();
     };
-    ip_lookup
-        .iter()
+    ips.iter()
         .map(|ip| ServerAddr {
             addr: SocketAddr::new(ip, srv.port),
             srv_name: srv_name.clone(),
@@ -149,7 +140,29 @@ async fn resolve_srv_target(pinger: &MinecraftPinger, srv: SRV) -> Vec<ServerAdd
 
 fn srv_name(target: &Name) -> Option<String> {
     let name = target.to_string().trim_end_matches('.').to_owned();
-    name.parse::<IpAddr>().is_err().then_some(name)
+    let is_ip = name.parse::<IpAddr>().is_ok();
+    (!is_ip).then_some(name)
+}
+
+fn parse_dns_name(host: &str) -> Result<Name, PingError> {
+    if host.contains(['\\', '*']) {
+        let message = format!("hostname contains an illegal character: {host}");
+        return Err(PingError::DnsParse(NetError::Proto(ProtoError::from(
+            message,
+        ))));
+    }
+
+    // `from_utf8` handles accents but rejects `_`.
+    let name = if host.bytes().all(is_ascii_hostname_byte) {
+        Name::from_ascii(host)
+    } else {
+        Name::from_utf8(host)
+    };
+    name.map_err(|e| PingError::DnsParse(e.into()))
+}
+
+fn is_ascii_hostname_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')
 }
 
 #[cfg(test)]
@@ -167,72 +180,75 @@ mod tests {
     use tokio::time::{sleep, timeout};
 
     #[test]
-    fn test_parse_host_accepts_underscore_in_label() {
-        let name = parse_host("my_server.example.lan").unwrap();
+    fn test_parse_dns_name_accepts_underscore_in_label() {
+        let name = parse_dns_name("my_server.example.lan").unwrap();
         assert_eq!(name.to_string(), "my_server.example.lan");
     }
 
     #[test]
-    fn test_parse_host_accepts_srv_prefix() {
-        let name = parse_host("_minecraft._tcp.example.com").unwrap();
+    fn test_parse_dns_name_accepts_srv_prefix() {
+        let name = parse_dns_name("_minecraft._tcp.example.com").unwrap();
         assert_eq!(name.to_string(), "_minecraft._tcp.example.com");
     }
 
     #[test]
-    fn test_parse_host_accepts_idn() {
-        let name = parse_host("münchen.example.com").unwrap();
+    fn test_parse_dns_name_accepts_idn() {
+        let name = parse_dns_name("münchen.example.com").unwrap();
         assert_eq!(name.to_ascii(), "xn--mnchen-3ya.example.com");
     }
 
     #[test]
-    fn test_parse_host_accepts_trailing_dot() {
-        let name = parse_host("example.com.").unwrap();
+    fn test_parse_dns_name_accepts_trailing_dot() {
+        let name = parse_dns_name("example.com.").unwrap();
         assert!(name.is_fqdn());
     }
 
     #[test]
-    fn test_parse_host_rejects_backslash_escape() {
-        assert!(parse_host("attacker.com\\.trusted.com").is_err());
-        assert!(parse_host("a\\_b.com").is_err());
+    fn test_parse_dns_name_rejects_backslash_escape() {
+        assert!(parse_dns_name("attacker.com\\.trusted.com").is_err());
+        assert!(parse_dns_name("a\\_b.com").is_err());
     }
 
     #[test]
-    fn test_parse_host_rejects_wildcard() {
-        assert!(parse_host("*.example.com").is_err());
-        assert!(parse_host("*ac.example.com").is_err());
+    fn test_parse_dns_name_rejects_wildcard() {
+        assert!(parse_dns_name("*.example.com").is_err());
+        assert!(parse_dns_name("*ac.example.com").is_err());
     }
 
     #[test]
-    fn test_parse_host_rejects_control_and_separators() {
-        assert!(parse_host("a b.com").is_err());
-        assert!(parse_host("a;b.com").is_err());
-        assert!(parse_host("a\nb.com").is_err());
-        assert!(parse_host("a\tb.com").is_err());
-        assert!(parse_host("a\0b.com").is_err());
-        assert!(parse_host("user@host.com").is_err());
-        assert!(parse_host("a\\/b.com").is_err());
+    fn test_parse_dns_name_rejects_control_and_separators() {
+        assert!(parse_dns_name("a b.com").is_err());
+        assert!(parse_dns_name("a;b.com").is_err());
+        assert!(parse_dns_name("a\nb.com").is_err());
+        assert!(parse_dns_name("a\tb.com").is_err());
+        assert!(parse_dns_name("a\0b.com").is_err());
+        assert!(parse_dns_name("user@host.com").is_err());
+        assert!(parse_dns_name("a\\/b.com").is_err());
     }
 
     #[test]
-    fn test_parse_host_rejects_oversized_label() {
+    fn test_parse_dns_name_rejects_oversized_label() {
         let long = format!("{}.com", "a".repeat(64));
-        assert!(parse_host(&long).is_err());
+        assert!(parse_dns_name(&long).is_err());
     }
 
     #[test]
-    fn test_parse_host_rejects_empty_label() {
-        assert!(parse_host(".example.com").is_err());
-        assert!(parse_host("a..b.com").is_err());
+    fn test_parse_dns_name_rejects_empty_label() {
+        assert!(parse_dns_name(".example.com").is_err());
+        assert!(parse_dns_name("a..b.com").is_err());
     }
 
     #[test]
-    fn test_parse_host_error_is_dns_parse() {
-        assert!(matches!(parse_host("a b.com"), Err(PingError::DnsParse(_))));
+    fn test_parse_dns_name_error_is_dns_parse() {
+        assert!(matches!(
+            parse_dns_name("a b.com"),
+            Err(PingError::DnsParse(_))
+        ));
     }
 
     #[test]
     fn test_srv_name() {
-        let name = |target: &str| srv_name(&parse_host(target).unwrap());
+        let name = |target: &str| srv_name(&parse_dns_name(target).unwrap());
         assert_eq!(name("mc1.play.test."), Some("mc1.play.test".to_string()));
         assert_eq!(name("8.8.8.8."), None);
     }
@@ -261,7 +277,7 @@ mod tests {
                             0,
                             0,
                             port,
-                            parse_host(target).unwrap(),
+                            parse_dns_name(target).unwrap(),
                         )))
                     }));
                 }
@@ -305,7 +321,7 @@ mod tests {
             dns_resolver: Arc::new(resolver),
         };
 
-        let resolve = resolve_filtered_addrs(&pinger, "play.test", 25565, "tcp", filter);
+        let resolve = resolve_servers(&pinger, "play.test", 25565, "tcp", filter);
         timeout(Duration::from_secs(3), resolve)
             .await
             .expect("SRV targets should resolve concurrently")
@@ -346,7 +362,7 @@ mod tests {
     #[tokio::test]
     async fn test_resolve_ip_literal_skips_dns() {
         let pinger = MinecraftPinger::new().unwrap();
-        let servers = resolve_all_addrs(&pinger, "127.0.0.1", 25565, "tcp")
+        let servers = find_servers(&pinger, "127.0.0.1", 25565, "tcp")
             .await
             .unwrap();
         assert_eq!(
@@ -359,11 +375,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_resolve_filtered_addrs_blocks_private_ip() {
+    async fn test_resolve_servers_blocks_private_ip() {
         let pinger = MinecraftPinger::new().unwrap();
         let filter: Arc<IpFilter> = Arc::new(is_public_ip);
-        let result =
-            resolve_filtered_addrs(&pinger, "127.0.0.1", 25565, "tcp", Some(&filter)).await;
+        let result = resolve_servers(&pinger, "127.0.0.1", 25565, "tcp", Some(&filter)).await;
         assert!(matches!(result, Err(PingError::BlockedEndpoint(_))));
     }
 }
