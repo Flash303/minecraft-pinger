@@ -21,13 +21,14 @@ const NON_PUBLIC_IPV4: [(Ipv4Addr, u32); 13] = [
 ];
 
 /// `(network, prefix length)`
-const NON_PUBLIC_IPV6: [(Ipv6Addr, u32); 7] = [
-    (Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0), 16), // unspecified, loopback
-    (Ipv6Addr::new(0x0100, 0, 0, 0, 0, 0, 0, 0), 16), // discard-only
+const NON_PUBLIC_IPV6: [(Ipv6Addr, u32); 8] = [
+    (Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0, 0), 8), // loopback, local NAT64, reserved
+    (Ipv6Addr::new(0x0100, 0, 0, 0, 0, 0, 0, 0), 8), // discard-only, reserved
     (Ipv6Addr::new(0x2001, 0, 0, 0, 0, 0, 0, 0), 24), // Teredo, benchmarking, ORCHID
     (Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0), 32), // documentation
     (Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7), // unique local
     (Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0), 10), // link-local
+    (Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0), 10), // site-local
     (Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8), // multicast
 ];
 
@@ -36,10 +37,24 @@ const NON_PUBLIC_IPV6: [(Ipv6Addr, u32); 7] = [
 pub fn is_public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => is_public_ipv4(ip),
-        IpAddr::V6(ip) => match ip.to_ipv4_mapped() {
+        IpAddr::V6(ip) => match embedded_ipv4(ip) {
             Some(ip) => is_public_ipv4(ip),
             None => is_public_ipv6(ip),
         },
+    }
+}
+
+/// The IPv4 that is really reached: IPv4-mapped, NAT64 or 6to4 address.
+fn embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    match ip.segments() {
+        [0, 0, 0, 0, 0, 0xffff, high, low]
+        | [0x0064, 0xff9b, 0, 0, 0, 0, high, low]
+        | [0x2002, high, low, ..] => {
+            let [a, b] = high.to_be_bytes();
+            let [c, d] = low.to_be_bytes();
+            Some(Ipv4Addr::new(a, b, c, d))
+        }
+        _ => None,
     }
 }
 
@@ -116,6 +131,26 @@ mod tests {
         assert!(allowed("2606:4700:4700::1111"));
         assert!(allowed("2001:4860:4860::8888"));
         assert!(allowed("::ffff:8.8.8.8"));
+    }
+
+    #[test]
+    fn checks_the_ipv4_embedded_in_ipv6() {
+        for prefix in ["::ffff:", "64:ff9b::"] {
+            assert!(!allowed(&format!("{prefix}10.0.0.1")));
+            assert!(!allowed(&format!("{prefix}127.0.0.1")));
+            assert!(!allowed(&format!("{prefix}169.254.169.254")));
+            assert!(allowed(&format!("{prefix}8.8.8.8")));
+        }
+        assert!(!allowed("2002:a00:1::1"));
+        assert!(!allowed("2002:7f00:1::1"));
+        assert!(allowed("2002:808:808::1"));
+    }
+
+    #[test]
+    fn rejects_local_nat64_and_site_local() {
+        assert!(!allowed("64:ff9b:1::8.8.8.8"));
+        assert!(!allowed("fec0::1"));
+        assert!(!allowed("feff::1"));
     }
 
     #[test]
