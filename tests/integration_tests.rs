@@ -1,9 +1,13 @@
+#[cfg(feature = "bedrock")]
+use minecraft_pinger::bedrock::model::BedrockPing;
+#[cfg(feature = "java")]
+use minecraft_pinger::java::config::JavaPingConfigBuilder;
 use minecraft_pinger::{
-    MinecraftPinger, bedrock::model::BedrockPing, common::ip_filter::is_public_ip,
-    config::PingConfigBuilder, java::config::JavaPingConfigBuilder,
+    MinecraftPinger, common::ip_filter::is_public_ip, config::PingConfigBuilder,
 };
 use std::time::Duration;
 
+#[cfg(feature = "java")]
 #[test]
 fn test_full_java_config_builder() {
     let config = JavaPingConfigBuilder::new()
@@ -88,6 +92,7 @@ fn test_ip_filter_private_ips() {
     }
 }
 
+#[cfg(feature = "bedrock")]
 #[test]
 fn test_bedrock_ping_parsing() {
     let response_str = "MCPE;Test Server;589;1.20.0;10;20;1234567890;world;Survival;1;19132;123";
@@ -124,6 +129,7 @@ fn test_config_builder_chaining() {
     assert!(config.ip_filter().is_some());
 }
 
+#[cfg(feature = "java")]
 #[test]
 fn test_java_ping_config_from_ping_config() {
     let base = PingConfigBuilder::new()

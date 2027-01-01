@@ -4,7 +4,8 @@
 //! [`MinecraftPinger`] owns the shared DNS resolver; clone it freely,
 //! it is cheap (`Arc`-backed).
 //!
-//! ```rust,no_run
+#![cfg_attr(feature = "java", doc = "```rust,no_run")]
+#![cfg_attr(not(feature = "java"), doc = "```rust,ignore")]
 //! use minecraft_pinger::{MinecraftPinger, config::PingConfig};
 //! use minecraft_pinger::java::config::JavaPingConfig;
 //! use std::time::Duration;
