@@ -129,7 +129,7 @@ Created using `JavaPingConfig::from(&config)` or `JavaPingConfig::builder()`.
 | Builder Method | Type | Description |
 |----------------|------|-------------|
 | `set_protocol_version` | `i32` | Protocol ID sent in the handshake. |
-| `set_hostname` | `Option<String>` | Override the hostname sent in the handshake (defaults to the IP provided). `?`/`@` params inside are parsed and merged like the `ip` argument. |
+| `set_hostname` | `Option<String>` | Override the hostname sent in the handshake (defaults to the SRV target reached, or to the `ip` argument). `?`/`@` params inside are parsed and merged like the `ip` argument. |
 | `skip_favicon` | `self` | Drop the `favicon` field from the result (~20–130 KB per server). |
 | `skip_sample` | `self` | Drop the `players.sample` list from the result. |
 | `set_connection_id` | `impl Into<String>` | 26.4 connection id (`_id` param), matched against `allowed-connection-ids`. Prefer over hand-writing `?_id=...`. |
@@ -145,17 +145,18 @@ forms `id@host` and `host?key=value&flag`, e.g.
 `pinger.ping_java_server("alpha@mc.example.com", 25565, &cfg)` or
 `pinger.ping_java_server("mc.example.com?_id=alpha", 25565, &cfg)`.
 Only the bare base is resolved via DNS; params travel vanilla-encoded in
-the handshake. On SRV hits the resolved name becomes primary and
-`_o=<typed host>:<port>` is appended automatically (vanilla parity).
+the handshake. On SRV hits, the name of the SRV target actually reached is
+sent instead of the typed one. Vanilla also appends
+`_o=<typed host>:<port>`: call `enable_srv_origin` to do the same.
 
 ## ⏱️ Performance
 
-Measured 2026-10-25, release profile, same machine/network, alternating
-order (see `examples/bench_fleet.rs`):
+Measured with 1.0 on 2026-10-25, release profile, same machine/network,
+alternating order. Later versions have not been measured again.
 
 **Fleet: 10 rounds × 500 public servers (488 Java + 12 Bedrock), concurrency 64, timeout 4 s**
 
-| | crates.io 0.1.10 | 1.0 (this) |
+| | crates.io 0.1.10 | 1.0 |
 |---|---|---|
 | Wall time (mean of 10 runs) | 6328 ms | **6170 ms (−2,5 %)** |
 | Success (mean of 10 runs) | 469,5/500 | **470,1/500** |
