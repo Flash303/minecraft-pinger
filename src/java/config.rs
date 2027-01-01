@@ -1,4 +1,7 @@
-use crate::config::{DEFAULT_PROTOCOL_VERSION, PingConfig, PingConfigBuilder};
+use crate::common::ip_filter::is_public_ip;
+use crate::config::{DEFAULT_PROTOCOL_VERSION, PingConfig};
+use crate::java::handshake::ID_KEY;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Java-edition ping settings: common [`PingConfig`] plus handshake options.
@@ -85,15 +88,9 @@ impl Default for JavaPingConfig {
     }
 }
 
+/// Builder for [`JavaPingConfig`].
 pub struct JavaPingConfigBuilder {
-    common: PingConfigBuilder,
-    protocol_version: i32,
-    hostname: Option<String>,
-    skip_favicon: bool,
-    skip_sample: bool,
-    connection_params: Vec<(String, String)>,
-    send_srv_origin: bool,
-    handshake_params: bool,
+    config: JavaPingConfig,
 }
 
 impl Default for JavaPingConfigBuilder {
@@ -104,63 +101,53 @@ impl Default for JavaPingConfigBuilder {
 
 impl JavaPingConfigBuilder {
     pub fn new() -> Self {
-        JavaPingConfigBuilder {
-            common: PingConfigBuilder::new(),
-            protocol_version: DEFAULT_PROTOCOL_VERSION,
-            hostname: None,
-            skip_favicon: false,
-            skip_sample: false,
-            connection_params: Vec::new(),
-            send_srv_origin: false,
-            handshake_params: true,
-        }
+        Self::from(&PingConfig::default())
     }
 
     pub fn from(config: &PingConfig) -> Self {
-        JavaPingConfigBuilder {
-            common: PingConfigBuilder {
-                timeout: config.timeout(),
-                ip_filter: config.ip_filter().cloned(),
+        Self {
+            config: JavaPingConfig {
+                common: config.clone(),
+                protocol_version: DEFAULT_PROTOCOL_VERSION,
+                hostname: None,
+                skip_favicon: false,
+                skip_sample: false,
+                connection_params: Vec::new(),
+                send_srv_origin: false,
+                handshake_params: true,
             },
-            protocol_version: DEFAULT_PROTOCOL_VERSION,
-            hostname: None,
-            skip_favicon: false,
-            skip_sample: false,
-            connection_params: Vec::new(),
-            send_srv_origin: false,
-            handshake_params: true,
         }
     }
 
     pub fn set_protocol_version(mut self, protocol_version: i32) -> Self {
-        self.protocol_version = protocol_version;
+        self.config.protocol_version = protocol_version;
         self
     }
 
     pub fn set_hostname(mut self, hostname: Option<String>) -> Self {
-        self.hostname = hostname;
+        self.config.hostname = hostname;
         self
     }
 
     pub fn set_timeout(mut self, timeout: Duration) -> Self {
-        self.common = self.common.set_timeout(timeout);
+        self.config.common.timeout = timeout;
         self
     }
 
     pub fn deny_non_public_ips(mut self) -> Self {
-        self.common = self.common.deny_non_public_ips();
+        self.config.common.ip_filter = Some(Arc::new(is_public_ip));
         self
     }
 
     /// Drops the `favicon` field from the result.
     pub fn skip_favicon(mut self) -> Self {
-        self.skip_favicon = true;
+        self.config.skip_favicon = true;
         self
     }
 
     /// Drops the `players.sample` list from the result.
     pub fn skip_sample(mut self) -> Self {
-        self.skip_sample = true;
+        self.config.skip_sample = true;
         self
     }
 
@@ -168,8 +155,10 @@ impl JavaPingConfigBuilder {
     /// against `allowed-connection-ids`. Replaces any previously set id.
     /// Prefer this over hand-writing `?_id=...`: encoding is handled.
     pub fn set_connection_id(mut self, id: impl Into<String>) -> Self {
-        self.connection_params.retain(|(k, _)| k != "_id");
-        self.connection_params.push(("_id".to_string(), id.into()));
+        self.config.connection_params.retain(|(k, _)| k != ID_KEY);
+        self.config
+            .connection_params
+            .push((ID_KEY.to_string(), id.into()));
         self
     }
 
@@ -181,7 +170,9 @@ impl JavaPingConfigBuilder {
         key: impl Into<String>,
         value: impl Into<String>,
     ) -> Self {
-        self.connection_params.push((key.into(), value.into()));
+        self.config
+            .connection_params
+            .push((key.into(), value.into()));
         self
     }
 
@@ -190,55 +181,46 @@ impl JavaPingConfigBuilder {
         mut self,
         props: impl IntoIterator<Item = (String, String)>,
     ) -> Self {
-        self.connection_params.extend(props);
+        self.config.connection_params.extend(props);
         self
     }
 
     /// Clears all builder-provided connection properties.
     pub fn clear_connection_properties(mut self) -> Self {
-        self.connection_params.clear();
+        self.config.connection_params.clear();
         self
     }
 
     /// Appends `_o=<typed host>:<port>` on SRV hits (vanilla 26.4 parity).
     /// Note: exact-match frontends may reject the suffixed host.
     pub fn enable_srv_origin(mut self) -> Self {
-        self.send_srv_origin = true;
+        self.config.send_srv_origin = true;
         self
     }
 
     /// Stops appending `_o` on SRV hits (the default).
     /// The remaining params are still sent.
     pub fn disable_srv_origin(mut self) -> Self {
-        self.send_srv_origin = false;
+        self.config.send_srv_origin = false;
         self
     }
 
     /// Bypasses the 26.4 host pipeline: `ip` and `hostname` go through
     /// verbatim, pre-26.4 style (no parsing, no re-encoding, no `_o`).
     pub fn disable_handshake_params(mut self) -> Self {
-        self.handshake_params = false;
+        self.config.handshake_params = false;
         self
     }
 
     pub fn build(self) -> JavaPingConfig {
-        JavaPingConfig {
-            common: self.common.build(),
-            hostname: self.hostname,
-            protocol_version: self.protocol_version,
-            skip_favicon: self.skip_favicon,
-            skip_sample: self.skip_sample,
-            connection_params: self.connection_params,
-            send_srv_origin: self.send_srv_origin,
-            handshake_params: self.handshake_params,
-        }
+        self.config
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use crate::config::PingConfigBuilder;
 
     #[test]
     fn test_java_ping_config_builder_default() {

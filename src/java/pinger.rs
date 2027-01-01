@@ -11,75 +11,58 @@ use log::debug;
 use std::time::Instant;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
-use tokio::time::{Instant as TokioInstant, timeout_at};
+use tokio::time::timeout;
 
 impl MinecraftPinger {
     /// Pings a Java-edition server (status handshake + request).
     ///
     /// Resolves `_minecraft._tcp.<host>` SRV first, falls back to A/AAAA,
     /// applies the configured IP filter, then reports `latency` (ms) and
-    /// the address actually connected to. The whole call is bounded by
-    /// a single deadline derived from the configured timeout.
+    /// the address actually connected to. The configured timeout covers the
+    /// whole call.
     pub async fn ping_java_server(
         &self,
         ip: &str,
         port: u16,
         config: &JavaPingConfig,
     ) -> Result<JavaPing, PingError> {
-        let deadline = TokioInstant::now() + config.common().timeout();
-        self.ping_java_server_internal(ip, port, config, deadline)
-            .await
+        timeout(
+            config.common().timeout(),
+            self.ping_java_without_timeout(ip, port, config),
+        )
+        .await?
     }
 
-    async fn ping_java_server_internal(
+    async fn ping_java_without_timeout(
         &self,
         ip: &str,
         port: u16,
         config: &JavaPingConfig,
-        deadline: TokioInstant,
     ) -> Result<JavaPing, PingError> {
         debug!("Pinging server {}:{}", ip, port);
 
         let typed_host = read_host(ip, config)?;
+        let ip_filter = config.common().ip_filter();
+        let servers =
+            resolve_filtered_addrs(self, &typed_host.base, port, "tcp", ip_filter).await?;
 
-        let servers = timeout_at(
-            deadline,
-            resolve_filtered_addrs(
-                self,
-                &typed_host.base,
-                port,
-                "tcp",
-                config.common().ip_filter(),
-            ),
-        )
-        .await??;
-
-        let (mut stream, server) = timeout_at(deadline, connect_first(&servers)).await??;
+        let (mut stream, server) = connect_first(&servers).await?;
         let _ = stream.set_nodelay(true);
         debug!("Stream connected to {}", server.addr);
 
-        let start_time = Instant::now();
-
         let handshake_host =
             build_handshake_host(&typed_host, port, server.srv_name.as_deref(), config)?;
-        let mut buffer = BytesMut::with_capacity(256);
+        let mut request = BytesMut::new();
         write_ping_handshake(
-            &mut buffer,
+            &mut request,
             &handshake_host,
-            &server.addr.port(),
-            &config.protocol_version(),
+            server.addr.port(),
+            config.protocol_version(),
         )?;
-        write_ping_request(&mut buffer);
+        write_ping_request(&mut request);
 
-        timeout_at(deadline, stream.write_all(&buffer.freeze()))
-            .await?
-            .map_err(|_| PingError::SendPacket)?;
-        debug!("Stream all packets !");
-
-        let mut packet = timeout_at(deadline, read_packet(&mut stream)).await??;
-        debug!("Received Packet ID: {}", packet.id());
-
-        let json = read_string(&mut packet.data)?;
+        let start_time = Instant::now();
+        let json = exchange(&mut stream, &request).await?;
         let latency = start_time.elapsed().as_millis() as u32;
 
         let mut ping = parse_status(&json, config)?;
@@ -101,6 +84,19 @@ async fn connect_first(servers: &[ServerAddr]) -> Result<(TcpStream, &ServerAddr
     Err(PingError::ConnectionRefused)
 }
 
+/// Sends the request and returns the status JSON.
+async fn exchange(stream: &mut TcpStream, request: &[u8]) -> Result<String, PingError> {
+    stream
+        .write_all(request)
+        .await
+        .map_err(|_| PingError::SendPacket)?;
+    debug!("Request sent");
+
+    let mut packet = read_packet(stream).await?;
+    debug!("Received Packet ID: {}", packet.id());
+    read_string(&mut packet.data)
+}
+
 fn parse_status(json: &str, config: &JavaPingConfig) -> Result<JavaPing, PingError> {
     let mut ping: JavaPing = serde_json::from_str(json)?;
     if config.skip_favicon() {
@@ -119,6 +115,7 @@ mod tests {
     use super::*;
     use crate::common::protocol::{read_var_int, write_string, write_var_int};
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
@@ -236,6 +233,19 @@ mod tests {
             connect_first(&[down]).await,
             Err(PingError::ConnectionRefused)
         ));
+    }
+
+    #[tokio::test]
+    async fn ping_times_out_on_silent_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let config = JavaPingConfig::builder()
+            .set_timeout(Duration::from_millis(100))
+            .build();
+
+        let pinger = MinecraftPinger::new().unwrap();
+        let result = pinger.ping_java_server("127.0.0.1", port, &config).await;
+        assert!(matches!(result, Err(PingError::Timeout(_))));
     }
 
     #[test]

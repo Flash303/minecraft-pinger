@@ -5,7 +5,6 @@ pub const NEXT_BYTE_MASK: u32 = 0xFFFFFF80;
 pub const CONTINUATION_BIT: u8 = 0x80;
 pub const DATA_MASK: u8 = 0x7F;
 
-#[inline]
 pub(crate) fn write_var_int(buffer: &mut BytesMut, x: i32) {
     let mut ux = x as u32; // cast to u32 for logical shift
     while (ux & NEXT_BYTE_MASK) != 0 {
@@ -15,7 +14,6 @@ pub(crate) fn write_var_int(buffer: &mut BytesMut, x: i32) {
     buffer.put_u8(ux as u8); // put the last, often 0x000..
 }
 
-#[inline]
 pub(crate) fn var_int_len(x: i32) -> usize {
     let mut ux = x as u32;
     let mut len = 1;
@@ -26,39 +24,26 @@ pub(crate) fn var_int_len(x: i32) -> usize {
     len
 }
 
-#[inline]
 pub(crate) fn write_string(buffer: &mut BytesMut, string: &str) {
     write_var_int(buffer, string.len() as i32);
     buffer.put_slice(string.as_bytes());
 }
 
-macro_rules! decode_var_int {
-    ($read_byte:expr, $err_msg:literal) => {{
-        let mut result = 0i32;
-        let mut shift = 0;
-        loop {
-            let byte = $read_byte.map_err(|_| PingError::ReadPacket($err_msg))?;
-
-            result |= ((byte & DATA_MASK) as i32) << shift;
-            if byte & CONTINUATION_BIT == 0 {
-                break Ok(result);
-            }
-            shift += 7;
-
-            // Security
-            if shift >= 35 {
-                break Err(PingError::ReadPacket("Shift security"));
-            }
-        }
-    }};
-}
-
-#[inline]
 pub(crate) fn read_var_int(buf: &mut impl Buf) -> Result<i32, PingError> {
-    decode_var_int!(buf.try_get_u8(), "Read varint length (v1)")
+    let mut result = 0;
+    // An i32 takes at most 5 bytes of 7 bits.
+    for shift in [0, 7, 14, 21, 28] {
+        let byte = buf
+            .try_get_u8()
+            .map_err(|_| PingError::ReadPacket("Read varint length (v1)"))?;
+        result |= ((byte & DATA_MASK) as i32) << shift;
+        if byte & CONTINUATION_BIT == 0 {
+            return Ok(result);
+        }
+    }
+    Err(PingError::ReadPacket("Shift security"))
 }
 
-#[inline]
 pub(crate) fn read_string(buf: &mut BytesMut) -> Result<String, PingError> {
     let len = read_var_int(buf)? as usize;
     if buf.remaining() < len {

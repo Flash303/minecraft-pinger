@@ -1,13 +1,14 @@
 use crate::MinecraftPinger;
 use crate::bedrock::model::BedrockPing;
 use crate::bedrock::protocol::{create_ping, read_response};
-use crate::common::dns::{ServerAddr, resolve_filtered_addrs};
+use crate::common::dns::resolve_filtered_addrs;
 use crate::config::PingConfig;
 use crate::error::PingError;
 use log::debug;
+use std::net::SocketAddr;
 use std::time::Instant;
 use tokio::net::UdpSocket;
-use tokio::time::{Instant as TokioInstant, timeout_at};
+use tokio::time::timeout;
 
 impl MinecraftPinger {
     /// Pings a Bedrock server with a fresh UDP socket.
@@ -20,28 +21,9 @@ impl MinecraftPinger {
         port: u16,
         config: &PingConfig,
     ) -> Result<BedrockPing, PingError> {
-        let deadline = TokioInstant::now() + config.timeout();
-        self.ping_bedrock_server_internal(ip, port, config, deadline)
-            .await
-    }
-
-    async fn ping_bedrock_server_internal(
-        &self,
-        ip: &str,
-        port: u16,
-        config: &PingConfig,
-        deadline: TokioInstant,
-    ) -> Result<BedrockPing, PingError> {
-        debug!("Pinging bedrock server {}:{}", ip, port);
-
-        let servers = timeout_at(
-            deadline,
-            resolve_filtered_addrs(self, ip, port, "udp", config.ip_filter()),
-        )
-        .await??;
-
         let socket = UdpSocket::bind("0.0.0.0:0").await?;
-        Self::exchange(&socket, &servers, deadline).await
+        self.ping_bedrock_with_socket(&socket, ip, port, config)
+            .await
     }
 
     /// Pings a Bedrock server through a caller-provided UDP socket.
@@ -59,72 +41,52 @@ impl MinecraftPinger {
         port: u16,
         config: &PingConfig,
     ) -> Result<BedrockPing, PingError> {
-        let deadline = TokioInstant::now() + config.timeout();
-        self.ping_bedrock_with_socket_internal(socket, ip, port, config, deadline)
+        timeout(config.timeout(), async {
+            debug!("Pinging bedrock server {}:{}", ip, port);
+            let servers = resolve_filtered_addrs(self, ip, port, "udp", config.ip_filter()).await?;
+            let target = servers.first().ok_or(PingError::ConnectionRefused)?.addr;
+            exchange(socket, target).await
+        })
+        .await?
+    }
+}
+
+async fn exchange(socket: &UdpSocket, target: SocketAddr) -> Result<BedrockPing, PingError> {
+    let start_time = Instant::now();
+    socket
+        .send_to(&create_ping()?, target)
+        .await
+        .map_err(|_| PingError::SendPacket)?;
+
+    // A shared socket may carry other traffic: only accept the target reply.
+    let mut buffer = [0u8; 4096];
+    let len = loop {
+        let (len, from) = socket
+            .recv_from(&mut buffer)
             .await
-    }
-
-    async fn ping_bedrock_with_socket_internal(
-        &self,
-        socket: &UdpSocket,
-        ip: &str,
-        port: u16,
-        config: &PingConfig,
-        deadline: TokioInstant,
-    ) -> Result<BedrockPing, PingError> {
-        debug!("Pinging bedrock server {}:{} (shared socket)", ip, port);
-
-        let servers = timeout_at(
-            deadline,
-            resolve_filtered_addrs(self, ip, port, "udp", config.ip_filter()),
-        )
-        .await??;
-
-        Self::exchange(socket, &servers, deadline).await
-    }
-
-    async fn exchange(
-        socket: &UdpSocket,
-        servers: &[ServerAddr],
-        deadline: TokioInstant,
-    ) -> Result<BedrockPing, PingError> {
-        let start_time = Instant::now();
-        let target = servers.first().ok_or(PingError::ConnectionRefused)?.addr;
-
-        timeout_at(deadline, socket.send_to(&create_ping()?, target))
-            .await?
-            .map_err(|_| PingError::SendPacket)?;
-
-        // A shared socket may carry other traffic: only accept the target reply.
-        // A full buffer means the datagram may have been cut: reject it.
-        let mut buffer = [0u8; 4096];
-        let len = loop {
-            let (len, from) = timeout_at(deadline, socket.recv_from(&mut buffer))
-                .await?
-                .map_err(|_| PingError::ConnectionRefused)?;
-            if from == target {
-                break len;
-            }
-        };
-        if len == buffer.len() {
-            return Err(PingError::ReadPacket("truncated response"));
+            .map_err(|_| PingError::ConnectionRefused)?;
+        if from == target {
+            break len;
         }
+    };
+    let latency = start_time.elapsed().as_millis() as u32;
 
-        let mut response_bytes = &buffer[..len];
-        let latency = start_time.elapsed().as_millis() as u32;
-
-        let mut rs = read_response(&mut response_bytes)?;
-        rs.latency = latency;
-        rs.connected_addr = Some(target);
-
-        Ok(rs)
+    // A full buffer means the datagram may have been cut.
+    if len == buffer.len() {
+        return Err(PingError::ReadPacket("truncated response"));
     }
+
+    let mut ping = read_response(&mut &buffer[..len])?;
+    ping.latency = latency;
+    ping.connected_addr = Some(target);
+    Ok(ping)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::PingConfig;
+    use std::time::Duration;
     use tokio::net::UdpSocket;
 
     fn pong_bytes() -> Vec<u8> {
@@ -172,6 +134,19 @@ mod tests {
         assert_eq!(res.motd, "Test Server");
         assert_eq!(res.current_players, 10);
         assert_eq!(res.connected_addr.unwrap().port(), port);
+    }
+
+    #[tokio::test]
+    async fn ping_times_out_on_silent_server() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = server.local_addr().unwrap().port();
+        let config = PingConfig::builder()
+            .set_timeout(Duration::from_millis(100))
+            .build();
+
+        let pinger = MinecraftPinger::new().unwrap();
+        let result = pinger.ping_bedrock_server("127.0.0.1", port, &config).await;
+        assert!(matches!(result, Err(PingError::Timeout(_))));
     }
 
     #[tokio::test]

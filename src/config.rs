@@ -13,8 +13,8 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(1);
 /// if any, is behind an `Arc`).
 #[derive(Clone)]
 pub struct PingConfig {
-    timeout: Duration,
-    ip_filter: Option<Arc<IpFilter>>,
+    pub(crate) timeout: Duration,
+    pub(crate) ip_filter: Option<Arc<IpFilter>>,
 }
 
 impl PingConfig {
@@ -43,8 +43,8 @@ impl Default for PingConfig {
 /// Builder for [`PingConfig`].
 #[derive(Clone)]
 pub struct PingConfigBuilder {
-    pub(crate) timeout: Duration,
-    pub(crate) ip_filter: Option<Arc<IpFilter>>,
+    timeout: Duration,
+    ip_filter: Option<Arc<IpFilter>>,
 }
 
 impl Default for PingConfigBuilder {

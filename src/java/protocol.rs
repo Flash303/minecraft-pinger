@@ -15,8 +15,8 @@ const MAX_HANDSHAKE_HOST_LEN: usize = 1024;
 pub(crate) fn write_ping_handshake(
     buffer: &mut BytesMut,
     hostname: &str,
-    port: &u16,
-    protocol_version: &i32,
+    port: u16,
+    protocol_version: i32,
 ) -> Result<(), PingError> {
     if hostname.len() > MAX_HANDSHAKE_HOST_LEN {
         return Err(PingError::HandshakeHostTooLong {
@@ -24,16 +24,16 @@ pub(crate) fn write_ping_handshake(
         });
     }
     let payload_len = 1
-        + var_int_len(*protocol_version)
+        + var_int_len(protocol_version)
         + var_int_len(hostname.len() as i32)
         + hostname.len()
         + 2
         + var_int_len(1);
     write_var_int(buffer, payload_len as i32);
     buffer.put_u8(0x00);
-    write_var_int(buffer, *protocol_version); // protocol version
+    write_var_int(buffer, protocol_version); // protocol version
     write_string(buffer, hostname);
-    buffer.put_u16(*port); // Server Port
+    buffer.put_u16(port); // Server Port
     write_var_int(buffer, 1); // next state = 1 status
     Ok(())
 }
@@ -131,7 +131,7 @@ mod tests {
     #[test]
     fn test_write_ping_handshake() {
         let mut buffer = BytesMut::new();
-        write_ping_handshake(&mut buffer, "example.com", &25565, &775).unwrap();
+        write_ping_handshake(&mut buffer, "example.com", 25565, 775).unwrap();
 
         // Should have length prefix + handshake data
         assert!(!buffer.is_empty());
@@ -146,7 +146,7 @@ mod tests {
     fn test_write_ping_handshake_too_long() {
         let mut buffer = BytesMut::new();
         let long = "a".repeat(MAX_HANDSHAKE_HOST_LEN + 1);
-        let err = write_ping_handshake(&mut buffer, &long, &25565, &775).unwrap_err();
+        let err = write_ping_handshake(&mut buffer, &long, 25565, 775).unwrap_err();
         assert!(matches!(err, PingError::HandshakeHostTooLong { len: 1025 }));
         assert!(buffer.is_empty());
     }

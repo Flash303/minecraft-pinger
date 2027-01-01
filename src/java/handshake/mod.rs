@@ -12,7 +12,7 @@ use crate::java::config::JavaPingConfig;
 pub(crate) use host::HandshakeHost;
 
 /// Connection id, matched by the server against `allowed-connection-ids`.
-const ID_KEY: &str = "_id";
+pub(super) const ID_KEY: &str = "_id";
 /// `<typed host>:<typed port>`, tells the server which address led to the SRV.
 const ORIGIN_KEY: &str = "_o";
 
